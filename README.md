@@ -346,7 +346,7 @@ Needs Gentle Shell, Node.js and Rust 1.88 or newer ([requirements](docs/install.
 git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
 cd gentle-shell-gpui
 cargo build --release
-./target/release/gentle-shell-gpui .
+cargo run --release -p gentle-shell-gpui -- .
 ```
 
 The build makes the app and `gentle-shell-server`, which local agent tabs need beside it. `.` opens the current folder as a workspace; `--prompt "first message"` starts a new agent tab with that message.
