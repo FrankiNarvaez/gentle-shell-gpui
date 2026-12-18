@@ -17,10 +17,10 @@ const MS: Duration = Duration::from_millis(1);
 const PROBE: &str = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0" }"#;
 
 /// A temporary folder, removed with everything in it when dropped.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -33,7 +33,7 @@ impl Scratch {
         Self(dir)
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -563,6 +563,35 @@ fn a_canvas_held_still_draws_one_still_frame() {
     assert_eq!(run.ext.frame().unwrap().size, (120., 80.));
 }
 
+/// An overlay the host keeps waiting (another extension's plays) loses
+/// none of its time: its clock starts when its canvas first has an area.
+#[test]
+fn an_overlay_starts_its_time_when_its_canvas_has_an_area() {
+    let dir = Scratch::new("overlay-wait");
+    let code = "
+        gentle.canvas.draw((g, t) => { g.rect(0, 0, 10, 10, '#fff'); gentle.log('t ' + t); });
+        gentle.overlay.play(300);";
+    let mut run = start(code, dir.path());
+    run.until("overlay", 2000 * MS, |seen| {
+        seen.contains(&Output::Overlay { ms: 300 })
+    });
+    // Longer than the overlay: it waited, it didn't play.
+    std::thread::sleep(500 * MS);
+    run.ext.send(Input::Canvas {
+        width: 100.,
+        height: 80.,
+        moving: true,
+    });
+    run.logged("t ", 2000 * MS);
+    let first: f64 = run
+        .ext
+        .logs()
+        .iter()
+        .find_map(|l| l.strip_prefix("t ").map(|t| t.parse().unwrap()))
+        .unwrap();
+    assert!(first < 0.2, "the first frame's t is {first}");
+}
+
 #[test]
 fn a_frame_with_numbers_that_are_not_finite_is_rejected() {
     let dir = Scratch::new("bad-frame");
@@ -840,8 +869,8 @@ fn an_overlay_that_ends_while_throttled_is_not_a_wake() {
     with_worker("", dir.path(), |worker, _| {
         let now = worker.now();
         worker.overlay = Some(Overlay {
-            started: Duration::ZERO,
-            ends: now,
+            length: now,
+            started: Some(Duration::ZERO),
         });
         worker.share.record(now, 10 * SHARE_WINDOW);
         assert!(worker.share.throttled(worker.now()));

@@ -15,7 +15,7 @@
 mod engine;
 mod storage;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -355,11 +355,19 @@ fn run(start: Start, outbox: Outbox, events: Receiver<Input>) {
     }
 }
 
-/// The canvas overlay playing: when it started and when it ends, on the
-/// app clock.
+/// The canvas overlay playing: how long it lasts and when it started on
+/// the app clock. It starts when its canvas first has an area after
+/// `play`, so an overlay the host keeps waiting (another extension's
+/// plays) loses none of its time.
 struct Overlay {
-    started: Duration,
-    ends: Duration,
+    length: Duration,
+    started: Option<Duration>,
+}
+
+impl Overlay {
+    fn ends(&self) -> Option<Duration> {
+        self.started.map(|started| started + self.length)
+    }
 }
 
 struct Worker<'a> {
@@ -560,10 +568,23 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Drops an overlay that has ended. Runs no JS, so it isn't held back
-    /// while throttled.
+    /// Starts an overlay once its canvas has an area, then drops it when it
+    /// has ended. Runs no JS, so it isn't held back while throttled.
     fn expire_overlay(&mut self, now: Duration) {
-        if self.overlay.as_ref().is_some_and(|o| now >= o.ends) {
+        let area = self.canvas.width >= 1. && self.canvas.height >= 1.;
+        if let Some(overlay) = self
+            .overlay
+            .as_mut()
+            .filter(|o| area && o.started.is_none())
+        {
+            overlay.started = Some(now);
+        }
+        if self
+            .overlay
+            .as_ref()
+            .and_then(Overlay::ends)
+            .is_some_and(|ends| now >= ends)
+        {
             self.overlay = None;
             self.still = None;
         }
@@ -618,7 +639,9 @@ impl<'a> Worker<'a> {
 
     fn draw(&mut self, now: Duration) {
         let Some(overlay) = &self.overlay else { return };
-        let t = now.saturating_sub(overlay.started).as_secs_f64();
+        let t = now
+            .saturating_sub(overlay.started.unwrap_or(now))
+            .as_secs_f64();
         let Canvas {
             width,
             height,
@@ -694,10 +717,15 @@ impl<'a> Worker<'a> {
             .is_some()
             .then_some(now);
         let save = (self.engine.host.borrow().dirty && !self.keep_file).then_some(self.next_save);
-        [work, canvas, self.overlay.as_ref().map(|o| o.ends), save]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            work,
+            canvas,
+            self.overlay.as_ref().and_then(Overlay::ends),
+            save,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// One call into the extension, billed: `body` runs it, then what it
@@ -764,8 +792,8 @@ impl<'a> Worker<'a> {
                     let now = self.now();
                     let length = js_delay(ms);
                     self.overlay = Some(Overlay {
-                        started: now,
-                        ends: now + length,
+                        length,
+                        started: None,
                     });
                     self.still = None;
                     self.next_frame = now;

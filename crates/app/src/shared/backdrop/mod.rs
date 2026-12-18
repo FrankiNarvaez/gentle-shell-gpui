@@ -2083,8 +2083,9 @@ fn run_end(chunks: &[[f64; STRIDE]], start: usize) -> usize {
 /// Paint a scene's frame (`kit.js` documents the commands) in `bounds`, in
 /// the order it drew them: each run [`run_end`] finds in one layer, so
 /// thousands of shapes share a few draw orders instead of each being placed
-/// in GPUI's bounds tree.
-fn paint_frame(
+/// in GPUI's bounds tree. Extension canvases paint with it too
+/// (`features/extensions`).
+pub(crate) fn paint_frame(
     commands: &[f64],
     points: &[f64],
     bounds: Bounds<Pixels>,

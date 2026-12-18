@@ -64,7 +64,7 @@ gentle.on('command', ({ id }) => {
 
 **4. Try it**: open the palette (⌘K) and run **Hello: Say hello**.
 
-**5. Edit and enable again.** Enabling is bound to the package's content (a digest of `extension.json` and every `.js` file). After you change any of them the extension stops and waits until you enable it again.
+**5. Edit and enable again.** Enabling is bound to the package's content (a digest of `extension.json` and every `.js` file). After you change any of them, the next time the app reads the folder (when it starts, or when Configuration → Extensions reloads it) the extension stops and waits until you enable it again. Enabling reads the files afresh, so it runs what you just saved.
 
 ## The manifest: `extension.json`
 
@@ -223,7 +223,7 @@ The app keeps notices calm, whatever extensions send:
 | 8 waiting per extension | One more drops that extension's oldest waiting notice (no `dismissed` for it). |
 | Closed without an action | Sends `dismissed`. |
 
-Every notice shows which extension sent it and can always be closed by the person.
+Every notice shows which extension sent it and can always be closed by the person. A center notice takes the keyboard while it shows, so Escape closes it (as `dismissed`); a `timeoutMs` counts from when the notice shows, and running out also sends `dismissed`. Notices appear in the active window.
 
 ## Canvas
 
@@ -259,7 +259,7 @@ Colors are `'#rgb'`, `'#rrggbb'`, `'#rrggbbaa'`, `'rgb(…)'`, `'rgba(…)'` or 
 | --- | --- |
 | Per frame | At most 12,000 shapes and 131,072 (2¹⁷) points; every number finite. |
 | Pace | The next frame comes no sooner than 4× the last frame's CPU time, between 16 ms and 1 s. |
-| One overlay at a time | Another extension's `play` waits until the current one ends. |
+| One overlay at a time | Another extension's `play` waits until the current one ends. Its `ms`, and `t`, start when it shows. It plays in the active window. |
 | Nobody can see it | When the window isn't focused (and the person didn't ask animations to keep running) or motion is reduced, the canvas draws one still frame (`g.moving` is `false`) and then nothing, as the theme backgrounds do. |
 
 ## Debugging
