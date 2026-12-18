@@ -1409,3 +1409,17 @@ fn settings_that_arrive_during_a_settings_handler_apply_before_the_next_event() 
     drop(gate);
     assert_eq!(run.handled(), ["settings n=1", "settings n=2", "b n=2"]);
 }
+
+#[test]
+fn a_frame_with_numbers_beyond_f32_is_rejected() {
+    for body in [
+        "g.line(0, 0, 1e300, 1e300, '#fff');",
+        "g.polyline([0, 0, 1e300, 0, 1e300, 1e300], '#fff', 1, 2);",
+        "g.poly([0, 0, 1e300, 0, 1e300, 1e300], '#fff');",
+        "g.rect(1e300, 1e300, 1e300, 1e300, '#fff');",
+        "g.glow(10, 10, 1e300, '#fff');",
+    ] {
+        assert!(drawn(body).is_err(), "{body}");
+    }
+    assert_eq!(drawn("g.rect(1e6, -1e6, 10, 10, 0xffffff);"), Ok(1));
+}

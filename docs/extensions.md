@@ -201,7 +201,7 @@ One private JSON object per extension, kept in memory on its thread; `get` never
 - **Saving:** at most once a second, atomically (temporary file, then rename), and when the extension is disabled and when the app quits. A change made less than a second before a crash can be lost.
 - **Where:** `<app data>/user-extension-data/<id>/storage.json`, written only by the app. Don't edit it while the app runs.
 - **Failed save:** the changes are kept and saving is retried after 1, 2, 4… seconds, up to every 30 s; each failure is a line in the log.
-- **Unreadable file:** one larger than the limit (it isn't read), that isn't valid JSON or breaks these limits is kept aside as `storage.json.corrupt`; the extension starts with empty storage and a line in its log. One the app can't read at all (a permission, a disk error) stays where it is: the extension starts empty, with a line in its log, and its storage isn't saved over that file. The same holds for a bad file the app can't set aside (the log says so): nothing is saved while the extension runs, even if the problem goes away; restart it to try again.
+- **Unreadable file:** one larger than the limit (reading stops just past it), that isn't valid JSON or breaks these limits is kept aside as `storage.json.corrupt`; the extension starts with empty storage and a line in its log. One the app can't read at all (a permission, a disk error) stays where it is: the extension starts empty, with a line in its log, and its storage isn't saved over that file. The same holds for a bad file the app can't set aside (the log says so): nothing is saved while the extension runs, even if the problem goes away; restart it to try again.
 - **Removing** the extension in Configuration deletes its package and its storage.
 
 ## Notices
@@ -264,7 +264,7 @@ Colors are `'#rgb'`, `'#rrggbb'`, `'#rrggbbaa'`, `'rgb(…)'`, `'rgba(…)'` or 
 
 | Rule | Effect |
 | --- | --- |
-| Per frame | At most 12,000 shapes, 4,000 glows in at most 32 different color and alpha levels, 4,000 text characters in at most 128 different character, size and weight combinations, 128 lines, polylines and paths, and 8,192 path points; every number finite. A frame past any of these is not drawn and the log says which limit it broke. |
+| Per frame | At most 12,000 shapes, 4,000 glows in at most 32 different color and alpha levels, 4,000 text characters in at most 128 different character, size and weight combinations, 128 lines, polylines and paths, and 8,192 path points; every number finite and within ±10¹². A frame past any of these is not drawn and the log says which limit it broke. |
 | Pace | The next frame comes no sooner than 4× the longer of the last frame's CPU time and the time the app took to paint it, between 16 ms and 1 s. |
 | Slow to paint | If painting one frame takes the app over 16 ms three times within 60 s, that overlay stops and the log says so; the extension keeps running. |
 | One overlay at a time | Another extension's `play` waits until the current one ends. Its `ms`, and `t`, start when it shows. It plays in the active window. |

@@ -631,9 +631,20 @@ impl Engine {
     }
 }
 
+/// The largest magnitude a frame number may have. The painter works in
+/// `f32`: a finite `f64` such as `1e300` becomes infinite there and trips
+/// the path tessellator's finiteness assertion on the UI thread. `1e12`
+/// keeps a packed `0xRRGGBBAA` color and any coordinate well inside `f32`,
+/// even multiplied by another coordinate.
+const FRAME_NUMBER_MAX: f64 = 1e12;
+
+fn paintable(n: f64) -> bool {
+    n.is_finite() && n.abs() <= FRAME_NUMBER_MAX
+}
+
 /// `count` commands and `pairs` points of a frame the kit left: within
-/// [`MAX_SHAPES`] and [`POINTS_MAX`], every command number finite, every
-/// point finite or a subpath end (`NaN`, then 0 or 1), and within what
+/// [`MAX_SHAPES`] and [`POINTS_MAX`], every command number [`paintable`], every
+/// point paintable or a subpath end (`NaN`, then 0 or 1), and within what
 /// painting it may cost ([`paint_caps`]).
 fn read_frame(
     count: f64,
@@ -654,10 +665,12 @@ fn read_frame(
     }
     let ends_or_finite =
         points.as_chunks::<2>().0.iter().all(|[x, y]| {
-            (x.is_finite() && y.is_finite()) || (x.is_nan() && (*y == 0. || *y == 1.))
+            (paintable(*x) && paintable(*y)) || (x.is_nan() && (*y == 0. || *y == 1.))
         });
-    if !commands.iter().all(|n| n.is_finite()) || !ends_or_finite {
-        return Err("a frame's numbers must be finite".to_string());
+    if !commands.iter().copied().all(paintable) || !ends_or_finite {
+        return Err(format!(
+            "a frame's numbers must be finite and within ±{FRAME_NUMBER_MAX:e}"
+        ));
     }
     paint_caps(&commands)?;
     Ok((commands, points))
