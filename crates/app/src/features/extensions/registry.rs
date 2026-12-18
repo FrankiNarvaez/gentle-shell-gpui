@@ -836,6 +836,7 @@ impl Registry {
         };
         let running = self.running.remove(at);
         running.ext.stop();
+        self.slow_paints.remove(id);
         self.last_logs
             .insert(running.id.clone(), running.ext.logs());
         self.stopping.insert(running.id, running.ext);
