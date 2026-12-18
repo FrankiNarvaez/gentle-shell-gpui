@@ -142,11 +142,14 @@ the folder "Hello" must be named after the extension id "hello"
 | `gentle.storage.remove(key)` | Removes a key. |
 | `gentle.settings` | Current values of the declared settings: `{ "every-minutes": 60, … }`. |
 | `gentle.notify(notice)` | Shows a [notice](#notices). |
+| `gentle.closeNotice(id)` | Closes your notice with that id, visible or waiting (no `dismissed` is sent). |
 | `gentle.canvas.draw((g, t) => …)` | The function that draws the [canvas](#canvas). |
-| `gentle.overlay.play(ms)` | Shows the canvas over the window for `ms`. |
+| `gentle.overlay.play(ms)` | Shows the canvas over the window for `ms` (rounded up to whole milliseconds, at most 2³¹−1). `0` or less plays nothing; `NaN` logs an error. |
 | `gentle.uptime()` | Milliseconds since the app started. |
 | `gentle.language` | The interface language code (`"en"`, `"es"`). |
 | `gentle.log(...values)` | A line in the extension's [log](#debugging). |
+
+One call may queue at most 256 notices, logs and other effects, and at most 256 KiB of their text; the rest is dropped with a line in the log. Log lines and error messages are cut to 500 characters.
 
 Timers: at most 64 live at once (one more fails); a delay under 10 ms becomes 10 ms (negative and `NaN` too), and one over 2³¹−1 ms (about 24.8 days) becomes that. There is no `setTimeout`, `fetch`, `require` or `import`. Promises work; their jobs run on the extension's thread and count toward the call that queued them.
 
@@ -197,7 +200,8 @@ One private JSON object per extension, kept in memory on its thread; `get` never
 
 - **Saving:** at most once a second, atomically (temporary file, then rename), and when the extension is disabled and when the app quits. A change made less than a second before a crash can be lost.
 - **Where:** `<app data>/user-extension-data/<id>/storage.json`, written only by the app. Don't edit it while the app runs.
-- **Unreadable file:** one that isn't valid JSON or breaks these limits is kept aside as `storage.json.corrupt`; the extension starts with empty storage and a line in its log. One the app can't read at all (a permission, a disk error) stays where it is: the extension starts empty, with a line in its log, and its storage isn't saved over that file. The same holds for a bad file the app can't set aside (the log says so): nothing is saved while the extension runs, even if the problem goes away; restart it to try again.
+- **Failed save:** the changes are kept and saving is retried after 1, 2, 4… seconds, up to every 30 s; each failure is a line in the log.
+- **Unreadable file:** one larger than the limit (it isn't read), that isn't valid JSON or breaks these limits is kept aside as `storage.json.corrupt`; the extension starts with empty storage and a line in its log. One the app can't read at all (a permission, a disk error) stays where it is: the extension starts empty, with a line in its log, and its storage isn't saved over that file. The same holds for a bad file the app can't set aside (the log says so): nothing is saved while the extension runs, even if the problem goes away; restart it to try again.
 - **Removing** the extension in Configuration deletes its package and its storage.
 
 ## Notices
@@ -213,7 +217,7 @@ gentle.notify({
 });
 ```
 
-Too-long text is cut with `…`. A missing or bad id or title, more than three actions, two actions with one id, an unknown `placement`, a `timeoutMs` that isn't a positive whole number or a wrong type rejects the notice, with every problem in one message. A longer `timeoutMs` becomes 2³¹−1 ms (about 24.8 days), as a timer's delay does.
+Too-long text is cut with `…`. A notice whose JSON is over 64 KiB is rejected whole. A missing or bad id or title, more than three actions, two actions with one id, an unknown `placement`, a `timeoutMs` that isn't a positive whole number or a wrong type rejects the notice, with every problem in one message. A longer `timeoutMs` becomes 2³¹−1 ms (about 24.8 days), as a timer's delay does.
 
 The app keeps notices calm, whatever extensions send:
 
@@ -260,8 +264,9 @@ Colors are `'#rgb'`, `'#rrggbb'`, `'#rrggbbaa'`, `'rgb(…)'`, `'rgba(…)'` or 
 
 | Rule | Effect |
 | --- | --- |
-| Per frame | At most 12,000 shapes and 131,072 (2¹⁷) points; every number finite. |
-| Pace | The next frame comes no sooner than 4× the last frame's CPU time, between 16 ms and 1 s. |
+| Per frame | At most 12,000 shapes, 4,000 glows in at most 32 different color and alpha levels, 4,000 text characters in at most 128 different character, size and weight combinations, 128 lines, polylines and paths, and 8,192 path points; every number finite. A frame past any of these is not drawn and the log says which limit it broke. |
+| Pace | The next frame comes no sooner than 4× the longer of the last frame's CPU time and the time the app took to paint it, between 16 ms and 1 s. |
+| Slow to paint | If painting one frame takes the app over 16 ms three times within 60 s, that overlay stops and the log says so; the extension keeps running. |
 | One overlay at a time | Another extension's `play` waits until the current one ends. Its `ms`, and `t`, start when it shows. It plays in the active window. |
 | Nobody can see it | When the window isn't focused (and the person didn't ask animations to keep running) or motion is reduced, the canvas draws one still frame (`g.moving` is `false`) and then nothing, as the theme backgrounds do. |
 
