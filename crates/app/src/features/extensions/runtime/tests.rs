@@ -1423,3 +1423,25 @@ fn a_frame_with_numbers_beyond_f32_is_rejected() {
     }
     assert_eq!(drawn("g.rect(1e6, -1e6, 10, 10, 0xffffff);"), Ok(1));
 }
+
+#[test]
+fn frame_numbers_up_to_1e12_are_drawn_and_just_past_are_not() {
+    for ok in [
+        "g.rect(1e12, 0, 10, 10, 0xffffff);",
+        "g.rect(-1e12, 0, 10, 10, 0xffffff);",
+        "g.line(1e12, 1e12, -1e12, -1e12, '#fff', 1, 1e12);",
+        "g.polyline([1e12, 1e12, -1e12, 1e12, 0, -1e12], '#fff', 1, 1);",
+    ] {
+        assert_eq!(drawn(ok), Ok(1), "{ok}");
+    }
+    for bad in [
+        "g.rect(1000000000001, 0, 10, 10, 0xffffff);",
+        "g.rect(-1000000000001, 0, 10, 10, 0xffffff);",
+        "g.poly([0, 0, 1000000000001, 0, 5, 5], '#fff');",
+        "g.scale(1e300); g.rect(10, 10, 10, 10, 0xffffff);",
+        "g.translate(1e13, 0); g.rect(0, 0, 10, 10, 0xffffff);",
+        "g.rect(NaN, 0, 10, 10, 0xffffff);",
+    ] {
+        assert!(drawn(bad).is_err(), "{bad}");
+    }
+}
