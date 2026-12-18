@@ -24,7 +24,7 @@ mod sources;
 mod tests;
 mod view;
 
-use commands::{card_rows, command_row, screen_rows};
+use commands::{card_rows, command_row, extension_rows, screen_rows};
 pub use sources::switch_branch;
 pub(crate) use sources::walk_files;
 use sources::{Branch, list_branches};
@@ -159,6 +159,11 @@ pub enum PaletteAction {
     BrowserCard {
         stage: u64,
         command: CardCommand,
+    },
+    /// A manifest command of a running user extension.
+    ExtensionCommand {
+        extension: String,
+        command: String,
     },
 }
 
@@ -359,6 +364,7 @@ impl PaletteView {
             .map(|card| card_rows(card, cx))
             .unwrap_or_default();
         commands.extend(screen_rows(input.tab_layout, cx));
+        commands.extend(extension_rows(cx));
         commands.extend(
             input
                 .commands

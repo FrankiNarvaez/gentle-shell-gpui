@@ -52,6 +52,7 @@ mod theme;
 mod todo_style;
 mod tower;
 mod upgrade;
+mod user_extensions;
 mod view;
 mod workspaces;
 
@@ -171,6 +172,8 @@ pub struct SettingsView {
     /// Appearance › Workspace's miniatures: the measured width, the pointed
     /// tile and the tiles' focus.
     previews: previews::Previews,
+    /// Extensions: the app's own extensions (the user's packages).
+    user_extensions: Entity<user_extensions::UserExtensions>,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -347,6 +350,7 @@ impl SettingsView {
             remote: remote::RemoteUi::new(window, cx),
             telemetry: telemetry::TelemetryUi::default(),
             previews: previews::Previews::default(),
+            user_extensions: cx.new(user_extensions::UserExtensions::new),
         };
         #[cfg(test)]
         if cx.has_global::<InertSettingsProbes>() {

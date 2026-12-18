@@ -385,6 +385,9 @@ impl Workspace {
             PaletteAction::BrowserCard { stage, command } => {
                 self.run_card_command(stage, command, window, cx)
             }
+            PaletteAction::ExtensionCommand { extension, command } => {
+                crate::features::extensions::run_command(&extension, &command, cx)
+            }
         }
     }
 

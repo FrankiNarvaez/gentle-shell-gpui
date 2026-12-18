@@ -91,15 +91,92 @@ pub fn layer(window: &mut Window, cx: &mut App) -> Option<AnyView> {
 }
 
 /// The running extensions' commands, for the palette.
-#[allow(dead_code, reason = "the palette's caller is pending (T5 report)")]
 pub fn palette_commands(cx: &App) -> Vec<PaletteCommand> {
     registry(cx).map_or_else(Vec::new, |r| r.read(cx).palette_commands(cx))
 }
 
 /// Runs an extension's command chosen in the palette.
-#[allow(dead_code, reason = "the palette's caller is pending (T5 report)")]
 pub fn run_command(extension: &str, command: &str, cx: &App) {
     if let Some(registry) = registry(cx) {
         registry.read(cx).run_command(extension, command);
+    }
+}
+
+/// The host as other features' tests drive it: real runtimes over a
+/// temporary data folder.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::registry::{PackageState, Registry};
+    pub(crate) use super::runtime::tests::Scratch;
+
+    /// Writes package `id` (its `extension.json` and `main.js`) into the
+    /// extensions folder of data folder `root`.
+    pub(crate) fn install(root: &Path, id: &str, manifest: &str, main: &str) -> PathBuf {
+        let dir = root.join("user-extensions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("extension.json"), manifest).unwrap();
+        std::fs::write(dir.join("main.js"), main).unwrap();
+        dir
+    }
+
+    /// Starts the extensions over data folder `root` as the app does, with
+    /// the interface in English.
+    pub(crate) fn init(cx: &mut TestAppContext, root: &Path) -> Entity<Registry> {
+        // The extensions' threads wake the app's tasks from outside the
+        // test scheduler.
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::shared::language::use_for_test("en", cx);
+            super::init_at(root, Instant::now(), cx);
+            super::registry(cx).expect("initialized")
+        })
+    }
+
+    /// Draws and lets the threads work until `done`, or fails after 5 s.
+    pub(crate) fn wait(
+        cx: &mut VisualTestContext,
+        what: &str,
+        mut done: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let started = Instant::now();
+        loop {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Package `id`'s state, when it is listed.
+    pub(crate) fn state(
+        registry: &Entity<Registry>,
+        id: &str,
+        cx: &mut VisualTestContext,
+    ) -> Option<PackageState> {
+        cx.update(|_, cx| {
+            registry
+                .read(cx)
+                .list(cx)
+                .into_iter()
+                .find(|p| p.id == id)
+                .map(|p| p.state)
+        })
     }
 }

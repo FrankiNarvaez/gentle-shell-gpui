@@ -607,6 +607,29 @@ pub(super) fn card_rows(card: BrowserCard, cx: &App) -> Vec<Row> {
     rows
 }
 
+/// The running user extensions' manifest commands, titled "*Extension*:
+/// *command*".
+pub(super) fn extension_rows(cx: &App) -> Vec<Row> {
+    let group = language::text(cx, "palette.group.extensions");
+    crate::features::extensions::palette_commands(cx)
+        .into_iter()
+        .map(|c| Row {
+            icon: IconName::Puzzle,
+            title: c.title,
+            meta: String::new(),
+            detail: String::new(),
+            group: group.clone(),
+            action: PaletteAction::ExtensionCommand {
+                extension: c.extension,
+                command: c.command,
+            },
+            pending: false,
+            workspace: None,
+            current: false,
+        })
+        .collect()
+}
+
 /// The row of a slash command: `None` for commands that do nothing over RPC;
 /// terminal-only Gentle Shell ones open their native screen if available;
 /// unsupported commands stay visible as disabled SOON rows.

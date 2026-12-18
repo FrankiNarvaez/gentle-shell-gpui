@@ -131,6 +131,76 @@ fn tabs_are_found_by_title_or_workspace(cx: &mut TestAppContext) {
     assert!(found("zzz", cx).is_empty());
 }
 
+/// A running user extension's commands are rows under Extensions, found by
+/// their title; a stopped one's are not.
+#[gpui_kit::test]
+fn a_running_extensions_commands_are_rows_and_a_stopped_ones_are_not(cx: &mut TestAppContext) {
+    use crate::features::extensions::registry::PackageState;
+    use crate::features::extensions::testing::{Scratch, init, install, state, wait};
+    use gpui_kit::AppContext as _;
+
+    let scratch = Scratch::new("palette-rows");
+    let root = scratch.path();
+    let manifest = r#"{ "api": 0, "id": "hello", "name": "Hello", "version": "1.0.0",
+        "commands": [{ "id": "say-hello", "title": "Say hello" }] }"#;
+    install(root, "hello", manifest, "");
+    let registry = init(cx, root);
+    let input = || PaletteInput {
+        tabs: Vec::new(),
+        commands: Vec::new(),
+        workspaces: Vec::new(),
+        recent: Vec::new(),
+        root: root.to_path_buf(),
+        category: Category::Commands,
+        tab_layout: TabLayout::Horizontal,
+        browser_card: None,
+    };
+    let (_, cx) = cx.add_window_view(|window, cx| PaletteView::new(input(), window, cx));
+    // The rows a palette opened now shows for `query`, as (title, group,
+    // action).
+    let rows = |query: &str, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let view = cx.new(|cx| PaletteView::new(input(), window, cx));
+            view.update(cx, |this, cx| {
+                this.query
+                    .update(cx, |state, cx| state.set_value(query, window, cx));
+                this.refresh_rows(cx);
+                this.rows
+                    .iter()
+                    .filter(|row| matches!(row.action, PaletteAction::ExtensionCommand { .. }))
+                    .map(|row| (row.title.clone(), row.group.clone(), row.action.clone()))
+                    .collect::<Vec<_>>()
+            })
+        })
+    };
+    wait(cx, "found", |cx| {
+        state(&registry, "hello", cx) == Some(PackageState::Off)
+    });
+    assert!(rows("", cx).is_empty(), "an extension that is off has none");
+
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("hello", cx)));
+    wait(cx, "running", |cx| {
+        state(&registry, "hello", cx) == Some(PackageState::Running)
+    });
+    let action = PaletteAction::ExtensionCommand {
+        extension: "hello".into(),
+        command: "say-hello".into(),
+    };
+    let row = (
+        "Hello: Say hello".to_string(),
+        "Extensions".to_string(),
+        action,
+    );
+    assert_eq!(rows("say hello", cx), std::slice::from_ref(&row));
+    assert_eq!(rows("", cx), [row]);
+
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("hello", cx)));
+    wait(cx, "off", |cx| {
+        state(&registry, "hello", cx) == Some(PackageState::Off)
+    });
+    assert!(rows("say hello", cx).is_empty());
+}
+
 /// Every category can be reached by the pointer, whatever the size.
 #[gpui_kit::test]
 fn the_categories_stay_in_the_window_at_any_zoom(cx: &mut TestAppContext) {

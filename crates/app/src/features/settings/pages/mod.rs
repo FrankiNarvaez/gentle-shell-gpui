@@ -79,7 +79,14 @@ impl SettingsView {
             SettingsPage::RemoteAccess => Some(remote_access::render(self, cx)),
             SettingsPage::NotificationsAlerts => Some(page_.child(self.notifications_section(cx))),
             SettingsPage::NotificationsWater => Some(page_.child(self.hydration_section(cx))),
-            SettingsPage::Extensions => snapshot.map(|s| page_.child(self.packages_section(s, cx))),
+            // The app's own extensions show at once; Gentle Shell's packages
+            // wait for its configuration files.
+            SettingsPage::Extensions => Some(page_.child(self.user_extensions.clone()).child(
+                match snapshot {
+                    Some(s) => self.packages_section(s, cx).into_any_element(),
+                    None => reading_configuration(cx),
+                },
+            )),
             SettingsPage::UpdatesNews => Some(page_.child(self.changelog_section(cx))),
             SettingsPage::UpdatesApp => Some(page_.child(super::app::app_section(cx))),
             SettingsPage::UpdatesTools => {

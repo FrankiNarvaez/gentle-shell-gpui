@@ -392,7 +392,7 @@ impl SettingsPage {
                 "settings-nav-extensions-packages",
                 "settings.nav.extensions",
                 "settings.nav.extensions.description",
-                "package packages extension extensions install remove npm git local updates version management advanced",
+                "package packages extension extensions install remove npm git local updates version management advanced app user enable disable javascript log",
             ),
             Self::UpdatesNews => (
                 C::Updates,
