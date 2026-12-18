@@ -14,8 +14,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
+use gentle_core::extensions::budget::{DRAW, WINDOW};
 use gentle_core::extensions::{
-    Manifest, NoticeKey, NoticeQueue, SettingDecl, is_valid_id, resolve, validate_set,
+    Budget, Manifest, NoticeKey, NoticeQueue, SettingDecl, Supervisor, is_valid_id, resolve,
+    validate_set,
 };
 use gpui_kit::*;
 use serde_json::{Map, Value};
@@ -153,6 +155,9 @@ pub struct Registry {
     running: Vec<Running>,
     /// Extensions whose thread hasn't ended yet (running or stopping).
     alive: HashSet<String>,
+    /// Stopped extensions whose thread hasn't ended: what they log while
+    /// ending (a save that failed) reaches their last log once it has.
+    stopping: HashMap<String, Extension>,
     after_end: HashMap<String, AfterEnd>,
     /// The last log of extensions that stopped.
     last_logs: HashMap<String, Vec<String>>,
@@ -164,6 +169,9 @@ pub struct Registry {
     playing: Option<Playing>,
     /// The canvas each extension was last told: width, height, moving.
     canvases: HashMap<String, (f32, f32, bool)>,
+    /// Each extension's paints of a frame that took the UI thread longer
+    /// than the draw budget, with the draw budget's strike rule.
+    slow_paints: HashMap<String, Supervisor>,
     /// The latest frame the windows were asked to paint.
     painted: Option<Arc<Frame>>,
     /// Each open window's layer ([`super::layer`]), kept here so it keeps
@@ -236,6 +244,7 @@ impl Registry {
             saved,
             running: Vec::new(),
             alive: HashSet::new(),
+            stopping: HashMap::new(),
             after_end: HashMap::new(),
             last_logs: HashMap::new(),
             notices: NoticeQueue::default(),
@@ -243,6 +252,7 @@ impl Registry {
             overlays: VecDeque::new(),
             playing: None,
             canvases: HashMap::new(),
+            slow_paints: HashMap::new(),
             painted: None,
             layers: HashMap::new(),
             host: None,
@@ -534,6 +544,39 @@ impl Registry {
         self.running(id)?.ext.frame()
     }
 
+    /// The layer painted extension `id`'s frame in `took` on the UI thread.
+    /// The extension paces its next frames by it; a paint longer than the
+    /// draw budget (16 ms) for the third time within 60 s stops its overlay
+    /// with a line in its log. The extension keeps running: a slow paint
+    /// may be the machine's, not the extension's.
+    pub(super) fn painted(&mut self, id: &str, took: Duration, cx: &mut Context<Self>) {
+        let Some(running) = self.running(id) else {
+            return;
+        };
+        running.ext.send(Input::Painted(took));
+        let at = self.app_start.elapsed();
+        let third = self
+            .slow_paints
+            .entry(id.to_string())
+            .or_insert_with(|| Supervisor::new(Duration::ZERO))
+            .record(at, Budget::Draw, took)
+            .is_some();
+        if !third || !self.playing.as_ref().is_some_and(|p| p.id == id) {
+            return;
+        }
+        if let Some(running) = self.running(id) {
+            running.ext.log(&format!(
+                "the overlay was stopped: painting a frame took over {} ms 3 times within {} s (the last {} ms)",
+                DRAW.as_millis(),
+                WINDOW.as_secs(),
+                took.as_millis()
+            ));
+        }
+        self.end_overlay();
+        self.redraw(cx);
+        self.changed(cx);
+    }
+
     /// Whether window `window`'s layer draws the notices and the overlay:
     /// the active window does, and one window always does (the last active
     /// one while none is). Another window taking over redraws the rest.
@@ -781,6 +824,7 @@ impl Registry {
         self.alive.insert(id.clone());
         self.last_logs.remove(&id);
         self.canvases.remove(&id);
+        self.slow_paints.remove(&id);
         self.running.push(Running { id, ext });
     }
 
@@ -794,6 +838,7 @@ impl Registry {
         running.ext.stop();
         self.last_logs
             .insert(running.id.clone(), running.ext.logs());
+        self.stopping.insert(running.id, running.ext);
         let shown = self.notices.remove_extension(id);
         self.shown.retain(|key, _| key.extension != id);
         self.showing(shown);
@@ -830,6 +875,12 @@ impl Registry {
     fn drain(&mut self, cx: &mut Context<Self>) -> bool {
         while let Ok(id) = self.ended.try_recv() {
             self.alive.remove(&id);
+            if let Some(ext) = self.stopping.remove(&id)
+                && let Some(logs) = self.last_logs.get_mut(&id)
+            {
+                *logs = ext.logs();
+                self.changed(cx);
+            }
             match self.after_end.remove(&id) {
                 Some(AfterEnd::Start(manifest, code)) => {
                     self.start(manifest, code, cx);

@@ -38,7 +38,7 @@ use model::{Fit, LayerSource, VideoSource};
 use runner::{Pointer, Runner, RunnerSetup, Status, Wish};
 pub use scene::AppState;
 // What an extension's canvas (features/extensions) draws with and produces.
-pub(crate) use scene::{Frame, KIT, MAX_POINTS, MAX_SHAPES, STRIDE, copy_f64s};
+pub(crate) use scene::{Frame, KIT, MAX_SHAPES, STRIDE, copy_f64s};
 use scene::{Pace, Scene, Setup};
 
 /// The scenes the app ships, adapted from claude-desktop-themes (MIT, see
@@ -1930,6 +1930,26 @@ thread_local! {
     static GLYPH_FAMILY: std::cell::RefCell<SharedString> = Default::default();
 }
 
+/// A glyph command's size as painted.
+fn glyph_size(size: f64) -> f32 {
+    (size as f32).clamp(4., 200.)
+}
+
+/// What [`GLYPH_CACHE`] keeps a shaped glyph under: the character, its
+/// size in quarter pixels and whether it is bold.
+fn glyph_cache_key(ch: char, size: f32, bold: bool) -> (char, u32, bool) {
+    (ch, (size * 4.).round() as u32, bold)
+}
+
+/// The [`GLYPH_CACHE`] key of a glyph command's code point, size and bold
+/// flag (`kit.js`), or `None` when the code point is no character. An
+/// extension's frame is checked with it (`features/extensions`): each new
+/// key shapes a glyph on the UI thread.
+pub(crate) fn glyph_key(code: f64, size: f64, bold: f64) -> Option<(char, u32, bool)> {
+    let ch = char::from_u32(code as u32)?;
+    Some(glyph_cache_key(ch, glyph_size(size), bold != 0.))
+}
+
 fn glyph(
     ch: char,
     size: f32,
@@ -1937,7 +1957,7 @@ fn glyph(
     family: &SharedString,
     window: &mut Window,
 ) -> Option<Glyph> {
-    let key = (ch, (size * 4.).round() as u32, bold);
+    let key = glyph_cache_key(ch, size, bold);
     if let Some(hit) = GLYPH_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return hit;
     }
@@ -1986,6 +2006,17 @@ const GLOW_SIZE: u32 = 64;
 /// Steps of a glow's alpha: each has its own picture, as GPUI can't fade
 /// an image; finer than the eye tells apart.
 const GLOW_LEVELS: f64 = 64.;
+/// Glow pictures [`GLOW_CACHE`] keeps; one more empties it.
+pub(crate) const GLOW_CACHE_MAX: usize = 512;
+
+/// The [`GLOW_CACHE`] key of a glow command's color and alpha (`kit.js`):
+/// the color as painted and the alpha in [`GLOW_LEVELS`] steps, or `None`
+/// when it's too faint to show. An extension's frame is checked with it
+/// (`features/extensions`): each new key makes a picture on the UI thread.
+pub(crate) fn glow_key(rgb: f64, alpha: f64) -> Option<(u32, u8)> {
+    let level = (alpha.clamp(0., 1.) * GLOW_LEVELS).round() as u8;
+    (level > 0).then_some((rgb as u32, level))
+}
 
 thread_local! {
     /// Glow pictures by color and alpha step, kept in GPUI's atlas.
@@ -1995,18 +2026,15 @@ thread_local! {
 
 /// The picture of a glow of `rgb` at `alpha`, or `None` when it's too faint
 /// to show. One image replaces the 28 stacked discs it used to be.
-fn glow_image(rgb: u32, alpha: f64, window: &mut Window) -> Option<Arc<RenderImage>> {
-    let level = (alpha.clamp(0., 1.) * GLOW_LEVELS).round() as u8;
-    if level == 0 {
-        return None;
-    }
+fn glow_image(rgb: f64, alpha: f64, window: &mut Window) -> Option<Arc<RenderImage>> {
+    let (rgb, level) = glow_key(rgb, alpha)?;
     GLOW_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(hit) = cache.get(&(rgb, level)) {
             return Some(hit.clone());
         }
         // Only guards a scene that animates its glows' colors.
-        if cache.len() >= 512 {
+        if cache.len() >= GLOW_CACHE_MAX {
             for (_, old) in cache.drain() {
                 let _ = window.drop_image(old);
             }
@@ -2146,7 +2174,7 @@ fn paint_run(
                 let Some(ch) = char::from_u32(c[4] as u32) else {
                     continue;
                 };
-                let size = (c[3] as f32).clamp(4., 200.);
+                let size = glyph_size(c[3]);
                 let Some(g) = glyph(ch, size, c[7] != 0., family, window) else {
                     continue;
                 };
@@ -2164,7 +2192,7 @@ fn paint_run(
             // picture of the falloff, scaled to the radius)
             4 => {
                 let r = c[3];
-                let Some(image) = glow_image(c[4] as u32, c[5], window) else {
+                let Some(image) = glow_image(c[4], c[5], window) else {
                     continue;
                 };
                 let bounds = Bounds::new(

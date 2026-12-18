@@ -26,6 +26,7 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender, TrySendError};
+use gentle_core::extensions::timers::TIMER_MAX;
 use gentle_core::extensions::{
     Budget, CpuShare, DisableReason, Fatal, LogRing, Manifest, Notice, SettingDecl, Supervisor,
     Timers, frame_interval, resolve,
@@ -45,10 +46,46 @@ pub const OUTPUT_QUEUE: usize = 256;
 /// The longest the extension's thread waits for room in the output queue
 /// before it drops what it couldn't hand over (with a log line).
 const OUTPUT_WAIT: Duration = Duration::from_secs(2);
+/// The most bytes of text (notice texts and ids, log lines) one call may
+/// queue, with [`OUTPUT_QUEUE`] effects at most: past either the rest are
+/// dropped with a log line. Every text is already cut to its own limit, so
+/// this only bounds a call that queues many long ones: 256 KiB.
+pub const EFFECTS_BYTES: usize = 256 * 1024;
+/// The longest JSON a `notify` argument may take, in UTF-16 units: past it
+/// the notice is rejected before it becomes Rust text. Far above what any
+/// notice keeps (its texts are cut to their limits), so text a bit long is
+/// still cut with `…`, as the core's limits say.
+pub const NOTICE_JSON_MAX: usize = 64 * 1024;
+
+// What one frame may ask of the UI thread, besides the theme scenes' limit
+// of shapes (`MAX_SHAPES`). Painting is the UI thread's, so the frame is
+// checked on the extension's thread before it gets there; the numbers come
+// from `tests::worst_case_frame_at_the_caps_paints_within_8_ms` (an Apple M4,
+// release): a frame at every cap paints in ~5 ms median, ~7 ms p95,
+// against 40-90 ms for glows in 500 distinct pictures and ~113 ms for
+// 12,000 paths without them.
+
+/// Glows per frame: cheap from the glow cache, a picture each when not.
+pub const GLOWS_MAX: usize = 4_000;
+/// Distinct glow pictures per frame (color × opacity step, as the glow cache
+/// keys them): each new one is made on the UI thread (~20 µs). Well under
+/// the cache's capacity, so one frame can't empty it.
+pub const GLOW_KEYS_MAX: usize = 32;
+/// Characters per frame.
+pub const GLYPHS_MAX: usize = 4_000;
+/// Distinct characters (character × size × weight, as the glyph cache keys
+/// them) per frame: each new one is shaped on the UI thread.
+pub const GLYPH_KEYS_MAX: usize = 128;
+/// Lines, paths and path gradients per frame: each is built and tessellated
+/// on the UI thread (up to ~12 µs for a long stroke).
+pub const PATHS_MAX: usize = 128;
+/// Path points per frame (below the theme scenes' 2^17).
+pub const POINTS_MAX: usize = 8_192;
+
 /// Storage is saved at most this often while it changes, and on stop.
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 /// A failed save is tried again after [`SAVE_EVERY`], then twice as long
-/// each time up to this.
+/// each time, up to this.
 const SAVE_RETRY_MAX: Duration = Duration::from_secs(30);
 /// While throttled, how often the thread looks again: [`CpuShare`]'s step.
 const THROTTLE_STEP: Duration = Duration::from_millis(100);
@@ -96,6 +133,10 @@ pub enum Input {
         height: f32,
         moving: bool,
     },
+    /// How long painting the extension's latest frame took on the UI
+    /// thread: the next frames come no sooner than 4× that (as they do for
+    /// its own CPU time), between 16 ms and 1 s.
+    Painted(Duration),
 }
 
 /// What the extension asks of the UI ([`Extension::take`]).
@@ -143,6 +184,7 @@ struct Latest {
     settings: Option<Map<String, Value>>,
     language: Option<String>,
     canvas: Option<Canvas>,
+    painted: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -204,6 +246,7 @@ impl Extension {
             match input {
                 Input::Settings(values) => latest.settings = Some(values),
                 Input::Language(code) => latest.language = Some(code),
+                Input::Painted(took) => latest.painted = Some(took),
                 Input::Canvas {
                     width,
                     height,
@@ -218,9 +261,12 @@ impl Extension {
                 event => {
                     drop(latest);
                     if let Err(TrySendError::Full(event)) = self.events.try_send(event) {
-                        lock(&self.shared.logs).push(&format!(
-                            "dropped {event:?}: {INPUT_QUEUE} events were already waiting"
-                        ));
+                        push_log(
+                            &self.shared.logs,
+                            &format!(
+                                "dropped {event:?}: {INPUT_QUEUE} events were already waiting"
+                            ),
+                        );
                     }
                 }
             }
@@ -228,8 +274,12 @@ impl Extension {
         self.wake();
     }
 
-    /// Up to `max` outputs, oldest first, without waiting.
+    /// Up to `max` outputs, oldest first, without waiting; none once
+    /// stopped.
     pub fn take(&self, max: usize) -> Vec<Output> {
+        if self.stopped() {
+            return Vec::new();
+        }
         let taken: Vec<Output> = std::iter::from_fn(|| self.outputs.try_recv().ok())
             .take(max)
             .collect();
@@ -241,8 +291,12 @@ impl Extension {
     }
 
     /// The canvas's latest frame, already checked (shape and point limits,
-    /// finite numbers), in the theme backdrop's format.
+    /// finite numbers, what painting it may cost), in the theme backdrop's
+    /// format; none once stopped.
     pub fn frame(&self) -> Option<Arc<Frame>> {
+        if self.stopped() {
+            return None;
+        }
         lock(&self.shared.frame).clone()
     }
 
@@ -254,11 +308,25 @@ impl Extension {
             .collect()
     }
 
+    /// A line in the extension's log from the host (the app stopped its
+    /// overlay, say).
+    pub fn log(&self, line: &str) {
+        push_log(&self.shared.logs, line);
+    }
+
     /// Asks the thread to end: a running call is cut off, storage is saved
-    /// and the thread exits by itself. Never waits for it.
+    /// and the thread exits by itself. What it queued and its frame are
+    /// discarded at once, so nothing of it can still be taken or painted;
+    /// its log stays. Never waits for the thread.
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        *lock(&self.shared.frame) = None;
+        while self.outputs.try_recv().is_ok() {}
         self.wake();
+    }
+
+    fn stopped(&self) -> bool {
+        self.shared.stop.load(Ordering::Relaxed)
     }
 
     fn wake(&self) {
@@ -272,6 +340,17 @@ impl Drop for Extension {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Adds `line` to `logs` and returns it as kept: cut to the log's line limit
+/// before the lock is taken, so [`Extension::logs`] never waits behind a
+/// long line.
+fn push_log(logs: &Mutex<LogRing>, line: &str) -> String {
+    let mut one = LogRing::default();
+    one.push(line);
+    let kept = one.lines().next().unwrap_or_default().to_string();
+    lock(logs).push(&kept);
+    kept
 }
 
 /// The thread's side of the outputs.
@@ -313,11 +392,14 @@ impl Outbox {
                         return;
                     }
                     if waited >= OUTPUT_WAIT {
-                        lock(&self.shared.logs).push(&format!(
-                            "dropped {} outputs: the app took none for {} s",
-                            outputs.len(),
-                            OUTPUT_WAIT.as_secs()
-                        ));
+                        push_log(
+                            &self.shared.logs,
+                            &format!(
+                                "dropped {} outputs: the app took none for {} s",
+                                outputs.len(),
+                                OUTPUT_WAIT.as_secs()
+                            ),
+                        );
                         break;
                     }
                     // `Extension::take` wakes this thread when it makes room.
@@ -391,6 +473,11 @@ struct Worker<'a> {
     canvas: Canvas,
     overlay: Option<Overlay>,
     next_frame: Duration,
+    /// When the last moving frame was drawn, the CPU time it took, and how
+    /// long the UI took to paint the latest one: the next frame's pace.
+    drawn_at: Duration,
+    draw_cost: Duration,
+    paint_cost: Duration,
     /// The size a still frame was drawn at, while held still.
     still: Option<(f32, f32)>,
     /// It stopped for good.
@@ -459,6 +546,9 @@ impl<'a> Worker<'a> {
             canvas: Canvas::default(),
             overlay: None,
             next_frame: Duration::ZERO,
+            drawn_at: Duration::ZERO,
+            draw_cost: Duration::ZERO,
+            paint_cost: Duration::ZERO,
             still: None,
             disabled: false,
         };
@@ -506,9 +596,18 @@ impl<'a> Worker<'a> {
     }
 
     /// The UI's latest canvas: a new size or holding still draws a still
-    /// frame again; moving again draws at once.
+    /// frame again; moving again draws at once. A new paint time paces the
+    /// next frame.
     fn read_canvas(&mut self, now: Duration) {
-        let Some(canvas) = lock(&self.outbox.shared.latest).canvas.take() else {
+        let (canvas, painted) = {
+            let mut latest = lock(&self.outbox.shared.latest);
+            (latest.canvas.take(), latest.painted.take())
+        };
+        if let Some(took) = painted {
+            self.paint_cost = took;
+            self.pace();
+        }
+        let Some(canvas) = canvas else {
             return;
         };
         if canvas != self.canvas {
@@ -540,7 +639,10 @@ impl<'a> Worker<'a> {
                 }
                 Input::Dismissed { notice } => ("dismissed", json!({ "notice": notice })),
                 // State goes through `Latest`, never this queue.
-                Input::Settings(_) | Input::Language(_) | Input::Canvas { .. } => continue,
+                Input::Settings(_)
+                | Input::Language(_)
+                | Input::Canvas { .. }
+                | Input::Painted(_) => continue,
             };
             self.call(Call::Event(name), |engine| engine.emit(name, &payload));
         }
@@ -654,7 +756,9 @@ impl<'a> Worker<'a> {
             ended
         });
         if moving {
-            self.next_frame = self.now() + frame_interval(cost);
+            self.drawn_at = self.now();
+            self.draw_cost = cost;
+            self.pace();
         } else {
             self.still = Some((width, height));
         }
@@ -682,6 +786,14 @@ impl<'a> Worker<'a> {
             }
             None => {}
         }
+    }
+
+    /// The next moving frame comes no sooner than 4× what the last one cost:
+    /// its CPU time here or its paint on the UI thread, whichever is more
+    /// ([`frame_interval`]: between 16 ms and 1 s).
+    fn pace(&mut self) {
+        let interval = frame_interval(self.draw_cost.max(self.paint_cost));
+        self.next_frame = self.next_frame.max(self.drawn_at + interval);
     }
 
     /// When the loop has something to do next: JS work (held back while
@@ -779,6 +891,7 @@ impl<'a> Worker<'a> {
     fn take_effects(&mut self, outputs: &mut Vec<Output>) {
         let (effects, dropped) = {
             let mut host = self.engine.host.borrow_mut();
+            host.effect_bytes = 0;
             (
                 std::mem::take(&mut host.effects),
                 std::mem::take(&mut host.dropped),
@@ -789,8 +902,10 @@ impl<'a> Worker<'a> {
                 Op::Notify { id, notice } => outputs.push(Output::Notice { id, notice }),
                 Op::CloseNotice(id) => outputs.push(Output::CloseNotice { id }),
                 Op::Overlay(ms) => {
+                    let Some(length) = overlay_length(ms) else {
+                        continue;
+                    };
                     let now = self.now();
-                    let length = js_delay(ms);
                     self.overlay = Some(Overlay {
                         length,
                         started: None,
@@ -815,7 +930,8 @@ impl<'a> Worker<'a> {
             self.log(
                 outputs,
                 format!(
-                    "dropped {dropped} notices, logs or plays: more than {OUTPUT_QUEUE} in one call"
+                    "dropped {dropped} notices, logs or plays: more than {OUTPUT_QUEUE} or {} KiB in one call",
+                    EFFECTS_BYTES / 1024
                 ),
             );
         }
@@ -823,11 +939,8 @@ impl<'a> Worker<'a> {
 
     /// Adds `line` to the log and to `outputs`, as the log keeps it.
     fn log(&self, outputs: &mut Vec<Output>, line: String) {
-        let mut logs = lock(&self.outbox.shared.logs);
-        logs.push(&line);
-        if let Some(kept) = logs.lines().last() {
-            outputs.push(Output::Log(kept.to_string()));
-        }
+        let kept = push_log(&self.outbox.shared.logs, &line);
+        outputs.push(Output::Log(kept));
     }
 
     /// Saves the storage when it changed: at most once per
@@ -877,10 +990,11 @@ impl<'a> Worker<'a> {
     }
 }
 
-/// `ms` from JS as a duration, clamped as timers are (10 ms to about 24.8
-/// days; NaN as 10 ms), so no JS number can make it overflow.
-fn js_delay(ms: f64) -> Duration {
-    let mut once = Timers::default();
-    let _ = once.add(Duration::ZERO, ms, false);
-    once.next_due().unwrap_or_default()
+/// How long `overlay.play(ms)` plays: `ms` rounded up to whole
+/// milliseconds, at most the longest timer (about 24.8 days), so no JS
+/// number can make it overflow; `None` (nothing plays) for 0 or less. NaN
+/// never gets here: the bridge rejects it.
+fn overlay_length(ms: f64) -> Option<Duration> {
+    let ms = ms.ceil().min(TIMER_MAX.as_millis() as f64);
+    (ms >= 1.).then(|| Duration::from_millis(ms as u64))
 }

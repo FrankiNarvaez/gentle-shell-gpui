@@ -10,6 +10,7 @@
 //! nothing (ADR 0005, Decision 7).
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -128,13 +129,11 @@ impl Render for Layer {
 
 /// Extension `id`'s overlay canvas over the whole window: tells it its size
 /// and whether it may move, and paints its latest frame of this play with
-/// the backdrop's painter. It asks for no frames itself: a new frame from
-/// the extension redraws the layer.
-fn surface(
-    registry: Entity<Registry>,
-    id: String,
-    started: std::time::Instant,
-) -> impl IntoElement {
+/// the backdrop's painter, telling the registry how long that took (the
+/// extension paces its frames by it; slow paints stop the overlay). It asks
+/// for no frames itself: a new frame from the extension redraws the layer.
+fn surface(registry: Entity<Registry>, id: String, started: Instant) -> impl IntoElement {
+    let (painter, painted) = (registry.clone(), id.clone());
     canvas(
         move |bounds, window, cx| -> Option<Arc<Frame>> {
             let moving = canvas_moves(window, cx);
@@ -148,9 +147,12 @@ fn surface(
                 r.frame(&id).filter(|frame| frame.at >= started)
             })
         },
-        |bounds, frame, window, cx| {
+        move |bounds, frame, window, cx| {
             if let Some(frame) = frame {
+                let painting = Instant::now();
                 backdrop::paint_frame(&frame.commands, &frame.points, bounds, window, cx);
+                let took = painting.elapsed();
+                cx.defer(move |cx| painter.update(cx, |r, cx| r.painted(&painted, took, cx)));
             }
         },
     )

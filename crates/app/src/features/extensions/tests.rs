@@ -569,3 +569,229 @@ fn a_notice_closes_itself_after_its_timeout(cx: &mut TestAppContext) {
     });
     logged(&registry, "brief", "dismissed brief", cx);
 }
+
+/// Painting an extension's frame over the draw budget three times within a
+/// minute stops its overlay; the extension keeps running.
+#[gpui::test]
+fn three_slow_paints_stop_the_overlay_and_not_the_extension(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-slow-paint");
+    let root = scratch.path();
+    let commands = r#", "commands": [{ "id": "play", "title": "Play" }]"#;
+    install(
+        root,
+        "slow",
+        &manifest("slow", commands),
+        &PLAYER.replace("MS", "60000"),
+    );
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "slow", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "slow", cx);
+    cx.update(|_, cx| super::run_command("slow", "play", cx));
+    let playing = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| registry.read(cx).playing().map(|(id, _)| id.to_string()))
+    };
+    wait(cx, "the overlay plays", |cx| playing(cx).is_some());
+    let paint = |took: Duration, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| registry.update(cx, |r, cx| r.painted("slow", took, cx)));
+    };
+    paint(20 * MS, cx);
+    paint(20 * MS, cx);
+    // Within the budget: not counted.
+    paint(16 * MS, cx);
+    assert_eq!(playing(cx), Some("slow".to_string()));
+    paint(20 * MS, cx);
+    assert_eq!(playing(cx), None);
+    assert_eq!(state(&registry, "slow", cx), Some(PackageState::Running));
+    logged(
+        &registry,
+        "slow",
+        "the overlay was stopped: painting a frame took over 16 ms 3 times within 60 s (the last 20 ms)",
+        cx,
+    );
+}
+
+/// A save that fails while the extension stops shows in its log once its
+/// thread has ended.
+#[cfg(unix)]
+#[gpui::test]
+fn a_save_that_fails_on_disable_shows_in_the_log(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("host-save-error");
+    let root = scratch.path();
+    install(
+        root,
+        "saver",
+        &manifest("saver", ""),
+        "gentle.storage.set('a', 1);",
+    );
+    let data = root.join("user-extension-data").join("saver");
+    std::fs::create_dir_all(&data).unwrap();
+    let mode = |m| std::fs::set_permissions(&data, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    if std::fs::write(data.join("probe"), "").is_ok() {
+        mode(0o755);
+        eprintln!("skipped: this user writes into read-only folders");
+        return;
+    }
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "saver", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "saver", cx);
+    logged(&registry, "saver", "storage could not be saved", cx);
+    let failures = |cx: &mut VisualTestContext| {
+        view(&registry, "saver", cx).map_or(0, |p| {
+            p.logs
+                .iter()
+                .filter(|l| l.starts_with("storage could not be saved"))
+                .count()
+        })
+    };
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("saver", cx)));
+    let before = failures(cx);
+    // The last try, on the way out, comes after the extension stopped.
+    wait(cx, "the failure on disable", |cx| failures(cx) > before);
+    mode(0o755);
+}
+
+// ── Paint cost of an extension frame (bench) ───────────────────────────
+
+/// Paints its frames one per draw with the backdrop's painter, recording
+/// how long each paint took.
+struct Painter {
+    frames: Vec<(Vec<f64>, Vec<f64>)>,
+    at: usize,
+    took: std::rc::Rc<std::cell::RefCell<Vec<Duration>>>,
+}
+
+impl Render for Painter {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (commands, points) = self.frames[self.at % self.frames.len()].clone();
+        self.at += 1;
+        let took = self.took.clone();
+        div().size_full().child(
+            gpui_kit::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let started = Instant::now();
+                    crate::shared::backdrop::paint_frame(&commands, &points, bounds, window, cx);
+                    took.borrow_mut().push(started.elapsed());
+                },
+            )
+            .size_full(),
+        )
+    }
+}
+
+/// The costliest frame an extension may send, the `n`th of a run: every
+/// cap reached, each frame with glow pictures and characters no frame
+/// before it had (so every one misses its cache), long wide strokes (the
+/// costliest path to build) and rectangles for the rest of the shapes.
+fn worst_case_frame(n: usize) -> (Vec<f64>, Vec<f64>) {
+    use super::runtime::{
+        GLOW_KEYS_MAX, GLOWS_MAX, GLYPH_KEYS_MAX, GLYPHS_MAX, PATHS_MAX, POINTS_MAX,
+    };
+    use crate::shared::backdrop::{MAX_SHAPES, STRIDE};
+    let mut commands = Vec::with_capacity(MAX_SHAPES * STRIDE);
+    let mut points = Vec::with_capacity(POINTS_MAX * 2);
+    let mut push = |c: [f64; STRIDE]| commands.extend(c);
+    // Where shape `i` goes: rows of 1,000 across the window.
+    let at = |i: usize| ((i % 1000) as f64, (i / 1000 * 10) as f64);
+    for i in 0..GLOWS_MAX {
+        let color = (0x10_2030 + n * GLOW_KEYS_MAX + i % GLOW_KEYS_MAX) as f64;
+        push([4., at(i).0, at(i).1, 20., color, 0.5, 0., 0., 0., 0.]);
+    }
+    for i in 0..GLYPHS_MAX {
+        let ch = (0x4e00 + (n * GLYPH_KEYS_MAX + i % GLYPH_KEYS_MAX) % 20_000) as f64;
+        push([
+            3.,
+            at(i).0,
+            at(i).1,
+            13.,
+            ch,
+            0xff_ffff as f64,
+            1.,
+            0.,
+            0.,
+            0.,
+        ]);
+    }
+    let per = POINTS_MAX / PATHS_MAX;
+    for p in 0..PATHS_MAX {
+        let start = points.len() / 2;
+        for k in 0..per - 1 {
+            let a = k as f64 / per as f64 * std::f64::consts::TAU;
+            points.extend([
+                600. + 500. * a.cos() + (p % 7) as f64,
+                400. + 350. * (a * 3.).sin(),
+            ]);
+        }
+        points.extend([f64::NAN, 1.]);
+        push([
+            7.,
+            start as f64,
+            per as f64,
+            30.,
+            0x00_ff00 as f64,
+            0.5,
+            0.,
+            0.,
+            0.,
+            0.,
+        ]);
+    }
+    for i in GLOWS_MAX + GLYPHS_MAX + PATHS_MAX..MAX_SHAPES {
+        push([
+            1.,
+            at(i).0,
+            at(i).1,
+            3.,
+            3.,
+            0.,
+            0x80_8080 as f64,
+            1.,
+            0.,
+            0.,
+        ]);
+    }
+    (commands, points)
+}
+
+/// Measures what the costliest allowed extension frame costs the UI thread
+/// to paint, in a test window: the caps are chosen so it stays under ~8 ms.
+/// Release only (`cargo test --release -p gentle-shell-gpui
+/// worst_case_frame -- --ignored --nocapture`). The test window's text
+/// system shapes nothing and its atlas uploads nothing, so new characters'
+/// shaping and pictures' GPU uploads are not in the number: in the app,
+/// `Registry::painted` measures the real paint and stops an overlay that
+/// keeps going over 16 ms.
+#[gpui::test]
+#[ignore = "a release-mode measurement"]
+fn worst_case_frame_at_the_caps_paints_within_8_ms(cx: &mut TestAppContext) {
+    const FRAMES: usize = 100;
+    let took = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let frames: Vec<_> = (0..FRAMES).map(worst_case_frame).collect();
+    let painter = Painter {
+        frames,
+        at: 0,
+        took: took.clone(),
+    };
+    let (_, cx) = cx.add_window_view(move |_, _| painter);
+    for _ in 0..FRAMES {
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+    }
+    let mut took = took.borrow().clone();
+    took.sort();
+    let (median, p95, max) = (
+        took[took.len() / 2],
+        took[took.len() * 95 / 100],
+        took[took.len() - 1],
+    );
+    eprintln!(
+        "worst-case extension frame: median {median:?}, p95 {p95:?}, max {max:?} ({} paints)",
+        took.len()
+    );
+    assert!(p95 < 8 * MS, "p95 {p95:?}");
+}

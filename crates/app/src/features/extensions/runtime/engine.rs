@@ -5,11 +5,14 @@
 //! The bridge is one host function handed to the prelude as an argument
 //! (`post`), so it lives only in the prelude's closure. Whatever reaches it
 //! is parsed into [`Op`], a closed set; anything else is an error in the
-//! extension's log. Effects (notices, overlay, log lines) are queued for the
+//! extension's log. Text the extension made (a log line, a notice, an
+//! exception's message) becomes Rust text only up to its limit, cut with the
+//! engine's own `String.prototype.slice`. Effects (notices, overlay, log lines) are queued for the
 //! worker to take after the call; storage and timers answer at once, since
 //! `storage.get` returns a value and `storage.set` throws past a limit.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,19 +21,63 @@ use std::time::{Duration, Instant};
 use gentle_core::extensions::budget::HEAP_BYTES;
 use gentle_core::extensions::log::LOG_LINE_MAX;
 use gentle_core::extensions::{Notice, Timers, check_storage_set, is_valid_id};
-use rquickjs::function::Opt;
+use rquickjs::function::{Opt, This};
 use rquickjs::{
     Coerced, Context, Ctx, Exception, Function, Object, Persistent, Runtime, TypedArray, Value,
 };
 use serde_json::Map;
 
 use super::super::clock;
-use super::OUTPUT_QUEUE;
-use crate::shared::backdrop::{KIT, MAX_POINTS, MAX_SHAPES, STRIDE, copy_f64s};
+use super::{
+    EFFECTS_BYTES, GLOW_KEYS_MAX, GLOWS_MAX, GLYPH_KEYS_MAX, GLYPHS_MAX, NOTICE_JSON_MAX,
+    OUTPUT_QUEUE, PATHS_MAX, POINTS_MAX,
+};
+use crate::shared::backdrop::{
+    GLOW_CACHE_MAX, KIT, MAX_SHAPES, STRIDE, copy_f64s, glow_key, glyph_key,
+};
 
 const PRELUDE: &str = include_str!("../prelude.js");
 /// QuickJS's own stack limit (ADR 0005, Decision 3).
 const STACK_BYTES: usize = 256 * 1024;
+
+// One frame can't empty the glow cache, which the theme scene shares.
+const _: () = assert!(GLOW_KEYS_MAX < GLOW_CACHE_MAX);
+
+/// `String.prototype.slice` as the engine started, before main.js could
+/// replace it: the bridge cuts the extension's strings with it before they
+/// become Rust text. Taken out before the runtime is freed (`Engine`'s
+/// `Drop`), since the bridge holds it too.
+type Slice = Rc<RefCell<Option<Persistent<Function<'static>>>>>;
+
+/// The first `units` UTF-16 units of `text`, without converting the rest.
+fn head<'js>(
+    slice: &Function<'js>,
+    text: rquickjs::String<'js>,
+    units: usize,
+) -> rquickjs::Result<rquickjs::String<'js>> {
+    slice.call((This(text), 0., units as f64))
+}
+
+/// `text` as Rust text of at most `max` characters, followed by `…` when it
+/// has more (so the core's cut of it to `max` comes out as the whole
+/// string's would): only its first `2 × (max + 1)` UTF-16 units are
+/// converted, so a huge string never becomes a huge Rust one. `None` when
+/// a string that fits isn't text (a lone surrogate).
+fn cut<'js>(
+    slice: &Function<'js>,
+    text: rquickjs::String<'js>,
+    max: usize,
+) -> rquickjs::Result<Option<String>> {
+    let head = head(slice, text, 2 * max + 2)?;
+    let lossy = head.to_string_lossy()?;
+    if lossy.chars().count() > max {
+        let mut kept: String = lossy.chars().take(max).collect();
+        kept.push('…');
+        return Ok(Some(kept));
+    }
+    // It fit whole: converted strictly, as before the cut existed.
+    Ok(head.to_string().ok())
+}
 
 /// One operation an extension asked of the host, parsed from what reached
 /// `post`.
@@ -69,6 +116,7 @@ impl Op {
     /// is a malformed operation.
     fn parse<'js>(
         ctx: &Ctx<'js>,
+        slice: &Function<'js>,
         kind: &str,
         a: Option<Value<'js>>,
         b: Option<Value<'js>>,
@@ -80,24 +128,30 @@ impl Op {
         };
         let number = |v: &Option<Value<'js>>| v.as_ref().and_then(Value::as_number);
         let op = match kind {
-            "notify" => {
-                let json = to_json(ctx, a)?.unwrap_or(serde_json::Value::Null);
-                Notice::from_json(&json)
+            "notify" => match notice_json(ctx, slice, a)? {
+                None => Err(format!(
+                    "notify: the notice is larger than {} KiB",
+                    NOTICE_JSON_MAX / 1024
+                )),
+                Some(json) => Notice::from_json(&json)
                     .map(|(id, notice)| Op::Notify { id, notice })
-                    .map_err(|e| format!("notify: {e}"))
-            }
+                    .map_err(|e| format!("notify: {e}")),
+            },
             "closeNotice" => match string(&a) {
                 Some(id) if is_valid_id(&id) => Ok(Op::CloseNotice(id)),
                 _ => Err("closeNotice: the id must be a notice id".to_string()),
             },
             "overlay" => number(&a)
+                .filter(|ms| !ms.is_nan())
                 .map(Op::Overlay)
                 .ok_or_else(|| "overlay.play: ms must be a number".to_string()),
-            // Cut before it is queued: the log keeps no more, and a call may
-            // queue many.
-            "log" => string(&a)
-                .map(|line| Op::Log(cut_chars(line, LOG_LINE_MAX + 1)))
-                .ok_or_else(|| "log: not text".to_string()),
+            "log" => {
+                let line = match a.as_ref().and_then(Value::as_string) {
+                    Some(text) => cut(slice, text.clone(), LOG_LINE_MAX)?,
+                    None => None,
+                };
+                line.map(Op::Log).ok_or_else(|| "log: not text".to_string())
+            }
             "storage.get" | "storage.remove" | "storage.set" => {
                 let Some(key) = string(&a) else {
                     return Ok(Err(format!("{kind}: keys are strings")));
@@ -129,15 +183,44 @@ impl Op {
         };
         Ok(op)
     }
+
+    /// The bytes of text this effect keeps until the UI takes it.
+    fn text_bytes(&self) -> usize {
+        match self {
+            Op::Notify { id, notice } => {
+                id.len()
+                    + notice.title.len()
+                    + notice.body.len()
+                    + notice
+                        .actions
+                        .iter()
+                        .map(|a| a.id.len() + a.label.len())
+                        .sum::<usize>()
+            }
+            Op::CloseNotice(id) | Op::Log(id) => id.len(),
+            _ => 0,
+        }
+    }
 }
 
-/// `text`'s first `max` characters. One past the log's limit is kept, so
-/// the log still marks the line as cut.
-fn cut_chars(mut text: String, max: usize) -> String {
-    if let Some((at, _)) = text.char_indices().nth(max) {
-        text.truncate(at);
+/// `notify`'s argument as JSON (`JSON.stringify`, `null` when it has none):
+/// `None` when the JSON is longer than [`NOTICE_JSON_MAX`] UTF-16 units,
+/// found out converting only that many.
+fn notice_json<'js>(
+    ctx: &Ctx<'js>,
+    slice: &Function<'js>,
+    value: Option<Value<'js>>,
+) -> rquickjs::Result<Option<serde_json::Value>> {
+    let Some(text) = value.map(|v| ctx.json_stringify(v)).transpose()?.flatten() else {
+        return Ok(Some(serde_json::Value::Null));
+    };
+    let head = head(slice, text, NOTICE_JSON_MAX + 1)?;
+    if head.to_string_lossy()?.encode_utf16().count() > NOTICE_JSON_MAX {
+        return Ok(None);
     }
-    text
+    Ok(Some(
+        serde_json::from_str(&head.to_string()?).unwrap_or(serde_json::Value::Null),
+    ))
 }
 
 /// `value` as JSON (`JSON.stringify`); `None` when it has none (undefined,
@@ -162,7 +245,10 @@ pub(super) struct Host {
     pub(super) timers: Timers,
     /// The effects of the current call, for the worker to take after it.
     pub(super) effects: Vec<Op>,
-    /// Effects past [`OUTPUT_QUEUE`] in this call, dropped.
+    /// The text [`Host::effects`] keeps ([`EFFECTS_BYTES`] at most).
+    pub(super) effect_bytes: usize,
+    /// Effects past [`OUTPUT_QUEUE`] or [`EFFECTS_BYTES`] in this call,
+    /// dropped.
     pub(super) dropped: usize,
 }
 
@@ -174,12 +260,15 @@ impl Host {
             dirty: false,
             timers: Timers::default(),
             effects: Vec::new(),
+            effect_bytes: 0,
             dropped: 0,
         }
     }
 
     fn queue(&mut self, op: Op) {
-        if self.effects.len() < OUTPUT_QUEUE {
+        let bytes = op.text_bytes();
+        if self.effects.len() < OUTPUT_QUEUE && self.effect_bytes + bytes <= EFFECTS_BYTES {
+            self.effect_bytes += bytes;
             self.effects.push(op);
         } else {
             self.dropped += 1;
@@ -229,7 +318,11 @@ impl Host {
 }
 
 /// The bridge: `post(kind, a?, b?)`.
-fn bridge<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<Host>>) -> rquickjs::Result<Function<'js>> {
+fn bridge<'js>(
+    ctx: &Ctx<'js>,
+    host: Rc<RefCell<Host>>,
+    slice: Slice,
+) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>,
@@ -241,9 +334,14 @@ fn bridge<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<Host>>) -> rquickjs::Result<Func
                 .as_string()
                 .and_then(|s| s.to_string().ok())
                 .unwrap_or_default();
+            let slice = slice
+                .borrow()
+                .clone()
+                .ok_or(rquickjs::Error::Unknown)?
+                .restore(&ctx)?;
             // Parsing may run the extension's own JS (`toJSON`): the host
             // isn't borrowed until it is done.
-            match Op::parse(&ctx, &kind, a.0, b.0)? {
+            match Op::parse(&ctx, &slice, &kind, a.0, b.0)? {
                 Ok(op) => host.borrow_mut().apply(&ctx, op),
                 Err(problem) if answered(&kind) => Err(Exception::throw_type(&ctx, &problem)),
                 Err(problem) => {
@@ -281,7 +379,16 @@ pub(super) struct Engine {
     deadline: Rc<Cell<Duration>>,
     interrupted: Rc<Cell<bool>>,
     stop: Arc<AtomicBool>,
+    slice: Slice,
     pub(super) host: Rc<RefCell<Host>>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // The bridge holds `slice` too and is freed with the runtime, after
+        // this: the value must go while the runtime still exists.
+        self.slice.borrow_mut().take();
+    }
 }
 
 impl Engine {
@@ -310,6 +417,7 @@ impl Engine {
             deadline,
             interrupted,
             stop,
+            slice: Rc::default(),
             host: Rc::new(RefCell::new(host)),
         })
     }
@@ -328,15 +436,21 @@ impl Engine {
         language: &str,
     ) -> Ended {
         self.run(|ctx| {
+            let slice: Function = ctx
+                .globals()
+                .get::<_, Object>("String")?
+                .get::<_, Object>("prototype")?
+                .get("slice")?;
+            *self.slice.borrow_mut() = Some(Persistent::save(ctx, slice));
             ctx.eval::<(), _>(format!(
-                "const __MAX_SHAPES = {MAX_SHAPES}, __MAX_POINTS = {MAX_POINTS};"
+                "const __MAX_SHAPES = {MAX_SHAPES}, __MAX_POINTS = {POINTS_MAX};"
             ))?;
             ctx.eval::<(), _>(KIT)?;
             let prelude: Function = ctx.eval(PRELUDE)?;
             let settings =
                 ctx.json_parse(serde_json::Value::Object(settings.clone()).to_string())?;
-            let api: Object =
-                prelude.call((bridge(ctx, self.host.clone())?, settings, language))?;
+            let bridge = bridge(ctx, self.host.clone(), self.slice.clone())?;
+            let api: Object = prelude.call((bridge, settings, language))?;
             *self.api.borrow_mut() = Some(Persistent::save(ctx, api));
             // Opened on the first line, so errors name the file's own lines.
             ctx.eval::<(), _>(format!("{{{code}\n}}"))
@@ -391,12 +505,15 @@ impl Engine {
         let mut drawn = None;
         let ended = self.run(|ctx| {
             let api = self.api(ctx)?;
-            let count: f64 = api
+            let count: Value = api
                 .get::<_, Function>("draw")?
                 .call((size.0, size.1, t, moving))?;
-            if count < 0. {
+            // `null`: no draw function. Any other value is the kit's count,
+            // which main.js can assign: anything but a number is rejected.
+            if count.is_null() {
                 return Ok(());
             }
+            let count = count.as_number().unwrap_or(f64::NAN);
             let pairs: f64 = api.get::<_, Function>("pointCount")?.call(())?;
             let out: TypedArray<f64> = api.get::<_, Function>("out")?.call(())?;
             let points: TypedArray<f64> = api.get::<_, Function>("points")?.call(())?;
@@ -427,7 +544,7 @@ impl Engine {
                     Ok(()) => break,
                     Err(job) => {
                         let failed = match job.into_value(&ctx) {
-                            Ok(value) => self.thrown(value),
+                            Ok(value) => self.thrown(&ctx, value),
                             Err(err) => self.failed(&ctx, err),
                         };
                         if !matches!(failed, Ended::Threw(_)) || ended == Ended::Done {
@@ -442,7 +559,7 @@ impl Engine {
 
     fn failed(&self, ctx: &Ctx<'_>, err: rquickjs::Error) -> Ended {
         match err {
-            rquickjs::Error::Exception => self.thrown(ctx.catch()),
+            rquickjs::Error::Exception => self.thrown(ctx, ctx.catch()),
             rquickjs::Error::Allocation => Ended::OutOfMemory,
             other => self
                 .cut()
@@ -460,7 +577,9 @@ impl Engine {
         }
     }
 
-    fn thrown(&self, value: Value<'_>) -> Ended {
+    /// What the extension threw, for its log: its texts cut to a log line
+    /// before they become Rust text.
+    fn thrown<'js>(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Ended {
         if let Some(cut) = self.cut() {
             return cut;
         }
@@ -470,25 +589,42 @@ impl Engine {
         if value.is_null() {
             return Ended::OutOfMemory;
         }
+        let text = |text: rquickjs::String<'js>| -> Option<String> {
+            let slice = self.slice.borrow().clone()?.restore(ctx).ok()?;
+            cut(&slice, text, LOG_LINE_MAX).ok().flatten()
+        };
         let Some(exception) = value.as_exception() else {
             let text = value
-                .get::<Coerced<String>>()
-                .map_or_else(|_| "a value that isn't text".to_string(), |s| s.0);
+                .get::<Coerced<rquickjs::String>>()
+                .ok()
+                .and_then(|s| text(s.0))
+                .unwrap_or_else(|| "a value that isn't text".to_string());
             return Ended::Threw(format!("threw {text}"));
         };
-        let message = exception.message().unwrap_or_default();
+        let field = |key: &str| {
+            exception
+                .get::<_, Option<Coerced<rquickjs::String>>>(key)
+                .ok()
+                .flatten()
+                .and_then(|s| text(s.0))
+        };
+        let message = exception
+            .get::<_, Option<rquickjs::String>>("message")
+            .ok()
+            .flatten()
+            .and_then(text)
+            .unwrap_or_default();
         // QuickJS's own, uncatchable. A script that throws this message
         // itself only disables itself.
         if message == "out of memory" {
             return Ended::OutOfMemory;
         }
-        let name = exception
-            .get::<_, Option<Coerced<String>>>("name")
+        let name = field("name").unwrap_or_else(|| "Error".to_string());
+        let at = exception
+            .get::<_, Option<rquickjs::String>>("stack")
             .ok()
             .flatten()
-            .map_or_else(|| "Error".to_string(), |n| n.0);
-        let at = exception
-            .stack()
+            .and_then(text)
             .and_then(|s| s.lines().next().map(|l| format!(" ({})", l.trim())))
             .unwrap_or_default();
         Ended::Threw(format!("{name}: {message}{at}"))
@@ -496,8 +632,9 @@ impl Engine {
 }
 
 /// `count` commands and `pairs` points of a frame the kit left: within
-/// [`MAX_SHAPES`] and [`MAX_POINTS`], every command number finite, every
-/// point finite or a subpath end (`NaN`, then 0 or 1).
+/// [`MAX_SHAPES`] and [`POINTS_MAX`], every command number finite, every
+/// point finite or a subpath end (`NaN`, then 0 or 1), and within what
+/// painting it may cost ([`paint_caps`]).
 fn read_frame(
     count: f64,
     out: &TypedArray<'_, f64>,
@@ -508,8 +645,8 @@ fn read_frame(
         |n: f64, max: usize| (n >= 0. && n.fract() == 0. && n <= max as f64).then_some(n as usize);
     let count = whole(count, MAX_SHAPES)
         .ok_or_else(|| format!("a frame draws at most {MAX_SHAPES} shapes"))?;
-    let pairs = whole(pairs, MAX_POINTS)
-        .ok_or_else(|| format!("a frame has at most {MAX_POINTS} path points"))?;
+    let pairs = whole(pairs, POINTS_MAX)
+        .ok_or_else(|| format!("a frame has at most {POINTS_MAX} path points"))?;
     let commands = copy_f64s(out, count * STRIDE)?;
     let points = copy_f64s(points, pairs * 2)?;
     if commands.len() != count * STRIDE || points.len() != pairs * 2 {
@@ -522,5 +659,48 @@ fn read_frame(
     if !commands.iter().all(|n| n.is_finite()) || !ends_or_finite {
         return Err("a frame's numbers must be finite".to_string());
     }
+    paint_caps(&commands)?;
     Ok((commands, points))
+}
+
+/// What painting `commands` may cost the UI thread: at most [`GLOWS_MAX`]
+/// glows in [`GLOW_KEYS_MAX`] pictures, [`GLYPHS_MAX`] characters in
+/// [`GLYPH_KEYS_MAX`] shapes (keyed as the painter's caches key them, so
+/// opacities within one of the glow cache's steps are one picture) and
+/// [`PATHS_MAX`] lines and paths. A frame past any is rejected whole: a part
+/// of it could be drawn wrong in ways the author can't see.
+fn paint_caps(commands: &[f64]) -> Result<(), String> {
+    let (mut glows, mut glyphs, mut paths) = (0, 0, 0);
+    let (mut glow_keys, mut glyph_keys) = (HashSet::new(), HashSet::new());
+    for c in commands.as_chunks::<STRIDE>().0 {
+        match c[0] as u32 {
+            3 => {
+                glyphs += 1;
+                glyph_keys.extend(glyph_key(c[4], c[3], c[7]));
+            }
+            4 => {
+                glows += 1;
+                glow_keys.extend(glow_key(c[4], c[5]));
+            }
+            6..=8 => paths += 1,
+            _ => {}
+        }
+    }
+    if glows > GLOWS_MAX {
+        Err(format!("a frame draws at most {GLOWS_MAX} glows"))
+    } else if glow_keys.len() > GLOW_KEYS_MAX {
+        Err(format!(
+            "a frame's glows use at most {GLOW_KEYS_MAX} colors and opacities"
+        ))
+    } else if glyphs > GLYPHS_MAX {
+        Err(format!("a frame draws at most {GLYPHS_MAX} characters"))
+    } else if glyph_keys.len() > GLYPH_KEYS_MAX {
+        Err(format!(
+            "a frame's characters use at most {GLYPH_KEYS_MAX} characters, sizes and weights"
+        ))
+    } else if paths > PATHS_MAX {
+        Err(format!("a frame draws at most {PATHS_MAX} lines and paths"))
+    } else {
+        Ok(())
+    }
 }

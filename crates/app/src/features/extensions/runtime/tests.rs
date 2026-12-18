@@ -303,10 +303,15 @@ fn tampering_and_malformed_operations_only_reach_the_log() {
         attempt(() => { gentle.notify = () => {}; });
         attempt(() => { gentle.storage.set = () => {}; });
         attempt(() => { gentle.notify.extra = 1; });
-        globalThis.__host = { take: () => '[{"op":"notify"}]' };
-        globalThis.__api = { frame: () => 1e9 };
         gentle.log('frozen', Object.isFrozen(gentle), Object.isFrozen(gentle.notify),
             Object.isFrozen(gentle.storage), typeof post, gentle.notify.extra);
+        // No ambient authority: QuickJS's std and os modules, a module
+        // loader, a console, timers or network of the host's are absent.
+        gentle.log('globals', typeof std, typeof os, typeof require, typeof console,
+            typeof print, typeof scriptArgs, typeof setTimeout, typeof fetch,
+            typeof process, typeof Deno);
+        // What the engine does have: timing and microtasks, no authority.
+        gentle.log('present', typeof performance, typeof queueMicrotask);
         gentle.notify(42);
         gentle.notify({ id: '../escape', title: 'x' });
         gentle.notify({ id: 'ok', title: 'x', actions: [1, 2, 3, 4] });
@@ -330,6 +335,8 @@ fn tampering_and_malformed_operations_only_reach_the_log() {
     );
     for line in [
         "frozen true true true undefined undefined",
+        "globals undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined",
+        "present object function",
         "notify: notice: must be an object",
         "notify: id: must be 1-64",
         "notify: actions: at most 3",
@@ -345,6 +352,68 @@ fn tampering_and_malformed_operations_only_reach_the_log() {
         );
     }
     assert_eq!(logs.iter().filter(|l| l.contains("closeNotice")).count(), 2);
+}
+
+/// The kit's own buffers and counters (`__buf`, `__pts`, `__n`, `__np`)
+/// are globals main.js can assign. Whatever it puts there, the host reads
+/// at most a rejected frame and a log line: no panic, no frame, still
+/// running.
+#[test]
+fn hostile_kit_buffers_and_counters_only_reject_the_frame() {
+    for hostile in [
+        "__n = 1e9",
+        "__n = -1",
+        "__n = NaN",
+        "__n = 2.5",
+        "__n = 'x'",
+        "__np = 1e12",
+        "__np = -2",
+        "__np = NaN",
+        "__np = 3",
+        "__buf = new Float64Array(0)",
+        "__buf = 5",
+        "__buf = [1, 2, 3]",
+        "__buf = new Float32Array(100)",
+        "__buf.buffer.transfer()",
+        "__pts = null",
+        "__np = 10; __pts = { length: 1e9 }",
+        "__np = 10; __pts = new Float64Array(new ArrayBuffer(16), 8, 1)",
+    ] {
+        let dir = Scratch::new("hostile");
+        let code = format!(
+            "gentle.canvas.draw(g => {{ g.rect(0, 0, 10, 10, '#fff'); {hostile}; }});
+             gentle.overlay.play(60000);"
+        );
+        let mut run = start(&code, dir.path());
+        run.ext.send(Input::Canvas {
+            width: 100.,
+            height: 80.,
+            moving: false,
+        });
+        let started = Instant::now();
+        while !run
+            .ext
+            .logs()
+            .iter()
+            .any(|l| l.starts_with("frame rejected: ") || l.starts_with("the canvas: "))
+        {
+            assert!(
+                started.elapsed() < 2000 * MS,
+                "{hostile}: {:?}",
+                run.ext.logs()
+            );
+            run.seen.extend(run.ext.take(64));
+            std::thread::sleep(2 * MS);
+        }
+        run.seen.extend(run.ext.take(64));
+        assert!(run.ext.frame().is_none(), "{hostile}: a frame was kept");
+        assert!(
+            !run.seen.iter().any(|o| matches!(o, Output::Disabled(_))),
+            "{hostile}: {:?}",
+            run.seen
+        );
+        assert!(!run.wake.is_closed(), "{hostile}: the thread ended");
+    }
 }
 
 #[test]
@@ -727,6 +796,344 @@ fn events_settings_language_and_uptime_reach_the_extension() {
     });
 }
 
+/// What one frame drawn by `draw` (the body of `g => { … }`) comes to: the
+/// number of its commands, or the line it was rejected with.
+fn drawn(draw: &str) -> Result<usize, String> {
+    let dir = Scratch::new("caps");
+    let code = format!("gentle.canvas.draw(g => {{ {draw} }}); gentle.overlay.play(60000);");
+    let run = start(&code, dir.path());
+    run.ext.send(Input::Canvas {
+        width: 800.,
+        height: 600.,
+        moving: false,
+    });
+    let started = Instant::now();
+    loop {
+        if let Some(frame) = run.ext.frame() {
+            return Ok(frame.commands.len() / STRIDE);
+        }
+        if let Some(line) = run
+            .ext
+            .logs()
+            .into_iter()
+            .find(|l| l.starts_with("frame rejected"))
+        {
+            return Err(line);
+        }
+        assert!(
+            started.elapsed() < 2000 * MS,
+            "{draw}: {:?}",
+            run.ext.logs()
+        );
+        std::thread::sleep(2 * MS);
+    }
+}
+
+/// What a frame may cost the UI thread to paint is checked on the
+/// extension's thread: glows and characters, the new pictures and shapes
+/// their caches would make, lines and paths, and points.
+#[test]
+fn frames_past_the_paint_caps_are_rejected_and_frames_at_them_drawn() {
+    let rejected = |why: &str| Err(format!("frame rejected: {why}"));
+    let glows = |n: u32, color: &str, alpha: &str| {
+        drawn(&format!(
+            "for (let i = 0; i < {n}; i++) g.glow(i, 0, 5, {color}, {alpha});"
+        ))
+    };
+    assert_eq!(glows(4000, "'#fff'", "0.5"), Ok(4000));
+    assert_eq!(
+        glows(4001, "'#fff'", "0.5"),
+        rejected("a frame draws at most 4000 glows")
+    );
+    // Each color and opacity step is a picture of its own.
+    assert_eq!(glows(32, "i", "1"), Ok(32));
+    let keys = rejected("a frame's glows use at most 32 colors and opacities");
+    assert_eq!(glows(33, "i", "1"), keys);
+    assert_eq!(glows(33, "'#fff'", "(i + 1) / 64"), keys);
+    // Opacities within one of the cache's steps are one picture.
+    assert_eq!(glows(64, "'#fff'", "0.5 + i / 10000"), Ok(64));
+
+    let text = |n: u32| drawn(&format!("g.text(400, 300, 'a'.repeat({n}), '#fff');"));
+    assert_eq!(text(4000), Ok(4000));
+    assert_eq!(
+        text(4001),
+        rejected("a frame draws at most 4000 characters")
+    );
+    let chars = |n: u32| {
+        drawn(&format!(
+            "for (let i = 0; i < {n}; i++) g.text(10, 10, String.fromCodePoint(0x4e00 + i), '#fff');"
+        ))
+    };
+    assert_eq!(chars(128), Ok(128));
+    let shapes = rejected("a frame's characters use at most 128 characters, sizes and weights");
+    assert_eq!(chars(129), shapes);
+    let sizes = "for (let i = 0; i < 129; i++) g.text(10, 10, 'a', '#fff', 1, 4 + i);";
+    assert_eq!(drawn(sizes), shapes);
+
+    let lines = |n: u32| {
+        drawn(&format!(
+            "for (let i = 0; i < {n}; i++) g.line(0, i, 10, i, '#fff');"
+        ))
+    };
+    assert_eq!(lines(128), Ok(128));
+    assert_eq!(
+        lines(129),
+        rejected("a frame draws at most 128 lines and paths")
+    );
+    // A polygon of n points takes n + 1 pairs (its end marker).
+    let poly = |n: u32| {
+        drawn(&format!(
+            "g.poly(Array.from({{ length: {} }}, (_, i) => i % 500), '#fff');",
+            2 * n
+        ))
+    };
+    assert_eq!(poly(8191), Ok(1));
+    assert_eq!(poly(8192), rejected("a frame has at most 8192 path points"));
+}
+
+#[test]
+fn stop_discards_the_queued_outputs_and_the_frame_at_once() {
+    let dir = Scratch::new("stop-discards");
+    let code = "
+        gentle.canvas.draw(g => g.rect(0, 0, 10, 10, '#fff'));
+        gentle.overlay.play(60000);
+        for (let i = 0; i < 20; i++) gentle.log('line ' + i);";
+    let run = start(code, dir.path());
+    run.ext.send(Input::Canvas {
+        width: 100.,
+        height: 80.,
+        moving: false,
+    });
+    let started = Instant::now();
+    while run.ext.frame().is_none() || run.ext.outputs.len() < 20 {
+        assert!(started.elapsed() < 2000 * MS, "{:?}", run.ext.logs());
+        std::thread::sleep(2 * MS);
+    }
+    run.ext.stop();
+    assert!(run.ext.take(1000).is_empty());
+    assert!(run.ext.frame().is_none());
+    assert!(run.ext.outputs.is_empty());
+    // Its log stays readable.
+    assert!(run.ext.logs().contains(&"line 19".to_string()));
+}
+
+#[test]
+fn effects_past_256_kib_in_one_call_are_dropped() {
+    let dir = Scratch::new("effect-bytes");
+    // 500 characters of 3 bytes: 1,500 bytes a line, 174 fit in 256 KiB.
+    let mut run = start(
+        "for (let i = 0; i < 200; i++) gentle.log('€'.repeat(500));",
+        dir.path(),
+    );
+    run.logged("dropped 26 notices, logs or plays", 2000 * MS);
+    let kept = run.ext.logs().iter().filter(|l| l.starts_with('€')).count();
+    assert_eq!(kept, 174);
+}
+
+#[test]
+fn a_notice_whose_json_is_over_64_kib_is_rejected_and_long_text_is_cut() {
+    let dir = Scratch::new("notice-size");
+    let code = "
+        gentle.notify({ id: 'big', title: 'Big', body: 'x'.repeat(70000) });
+        gentle.notify({ id: 'long', title: 'Long', body: 'y'.repeat(5000) });
+        gentle.log('done');";
+    let mut run = start(code, dir.path());
+    run.logged("done", 2000 * MS);
+    run.until("the notice", 2000 * MS, |seen| {
+        seen.iter().any(|o| matches!(o, Output::Notice { .. }))
+    });
+    let notices: Vec<(&String, usize)> = run
+        .seen
+        .iter()
+        .filter_map(|o| match o {
+            Output::Notice { id, notice } => Some((id, notice.body.chars().count())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices, [(&"long".to_string(), 1000)]);
+    assert!(
+        run.ext
+            .logs()
+            .contains(&"notify: the notice is larger than 64 KiB".to_string()),
+        "{:?}",
+        run.ext.logs()
+    );
+}
+
+#[test]
+fn a_storage_file_past_its_size_is_set_aside_unread() {
+    let dir = Scratch::new("storage-size");
+    let file = dir.path().join(storage::FILE);
+    let big = format!(r#"{{"k":"{}"}}"#, "v".repeat(1100 * 1024));
+    std::fs::write(&file, &big).unwrap();
+    let mut run = start("gentle.log('k ' + gentle.storage.get('k'));", dir.path());
+    run.logged("k undefined", 2000 * MS);
+    assert!(
+        run.ext.logs().iter().any(|l| l
+            == "storage.json is larger than 1088 KiB: kept aside as storage.json.corrupt, starting empty"),
+        "{:?}",
+        run.ext.logs()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(storage::CORRUPT)).unwrap(),
+        big
+    );
+}
+
+/// A save that fails keeps the changes and is tried again, waiting longer
+/// each time.
+#[cfg(unix)]
+#[test]
+fn a_failed_save_keeps_the_changes_and_tries_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Scratch::new("save-retry");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mode = |m| std::fs::set_permissions(&data, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    if std::fs::write(data.join("probe"), "").is_ok() {
+        mode(0o755);
+        eprintln!("skipped: this user writes into read-only folders");
+        return;
+    }
+    let mut run = start("gentle.storage.set('a', 1);", &data);
+    run.logged("storage could not be saved", 3000 * MS);
+    mode(0o755);
+    let file = data.join(storage::FILE);
+    let started = Instant::now();
+    while std::fs::read_to_string(&file).ok().as_deref() != Some(r#"{"a":1}"#) {
+        assert!(started.elapsed() < 5000 * MS, "{:?}", run.ext.logs());
+        std::thread::sleep(10 * MS);
+    }
+}
+
+/// `overlay.play(ms)`: whole milliseconds up to the longest timer; 0 or
+/// less plays nothing; NaN is an error.
+#[test]
+fn overlay_play_lengths_are_clamped_by_their_own_rule() {
+    let dir = Scratch::new("play");
+    let code = "
+        for (const ms of [0, -5, 0.2, 5, Infinity, NaN, 1e300]) gentle.overlay.play(ms);
+        gentle.log('done');";
+    let mut run = start(code, dir.path());
+    run.logged("done", 2000 * MS);
+    std::thread::sleep(20 * MS);
+    run.seen.extend(run.ext.take(64));
+    let longest = gentle_core::extensions::timers::TIMER_MAX.as_millis() as u64;
+    let plays: Vec<u64> = run
+        .seen
+        .iter()
+        .filter_map(|o| match o {
+            Output::Overlay { ms } => Some(*ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(plays, [1, 5, longest, longest]);
+    assert!(
+        run.ext
+            .logs()
+            .contains(&"overlay.play: ms must be a number".to_string())
+    );
+}
+
+/// Reading the log never waits while a long line is cut: the cut happens
+/// before the lock is taken, so a read takes a small part of a push.
+#[test]
+fn reading_the_log_never_waits_behind_a_long_line() {
+    let logs = Arc::new(Mutex::new(LogRing::default()));
+    let done = Arc::new(AtomicBool::new(false));
+    let pusher = {
+        let (logs, done) = (logs.clone(), done.clone());
+        std::thread::spawn(move || {
+            let line = "x".repeat(128 << 20);
+            let mut longest = Duration::ZERO;
+            for _ in 0..3 {
+                let started = Instant::now();
+                push_log(&logs, &line);
+                longest = longest.max(started.elapsed());
+            }
+            done.store(true, Ordering::Relaxed);
+            longest
+        })
+    };
+    let (mut slowest, mut reads) = (Duration::ZERO, 0);
+    while !done.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        reads += lock(&logs).lines().count().min(1);
+        slowest = slowest.max(started.elapsed());
+    }
+    let push = pusher.join().unwrap();
+    eprintln!(
+        "log reads while 128 MB lines were pushed ({push:?} each at most): slowest {slowest:?} ({reads} reads)"
+    );
+    assert!(
+        slowest * 4 < push,
+        "a read waited {slowest:?}, a push took {push:?}"
+    );
+    assert_eq!(lock(&logs).lines().count(), 3);
+}
+
+/// Text the extension makes is cut before it becomes Rust text, and comes
+/// out as the log's own cut of the whole would: a log line, an exception's
+/// message, characters outside the BMP, and a string that fits kept whole.
+#[test]
+fn long_texts_are_cut_as_the_log_keeps_them() {
+    let dir = Scratch::new("cut");
+    let code = r#"
+        gentle.log('x'.repeat(1e6));
+        gentle.log('😀'.repeat(500));
+        gentle.log('😀'.repeat(501));
+        gentle.log('a\ud800');
+        gentle.after(10, () => { throw new Error('m'.repeat(1e6)); });
+        gentle.after(20, () => { throw 't'.repeat(1e6); });"#;
+    let mut run = start(code, dir.path());
+    run.logged("threw ttt", 2000 * MS);
+    let logs = run.ext.logs();
+    let cut = |s: &str| format!("{}…", s.repeat(499));
+    assert_eq!(logs[0], cut("x"));
+    assert_eq!(logs[1], "😀".repeat(500));
+    assert_eq!(logs[2], cut("😀"));
+    assert_eq!(logs[3], "log: not text");
+    let message = format!("a timer: Error: {}", "m".repeat(1e6 as usize));
+    assert_eq!(logs[4], format!("{}…", &message[..499]));
+    assert_eq!(
+        logs[5],
+        format!("{}…", &format!("a timer: threw {}", "t".repeat(500))[..499])
+    );
+}
+
+/// A frame the UI took long to paint paces the next ones as a costly draw
+/// does: 4× the paint time between frames.
+#[test]
+fn a_slow_paint_paces_the_next_frames() {
+    let dir = Scratch::new("paint-pace");
+    let code = "
+        gentle.canvas.draw(g => { g.rect(0, 0, 10, 10, '#fff'); gentle.log('drew'); });
+        gentle.overlay.play(60000);";
+    let run = start(code, dir.path());
+    run.ext.send(Input::Canvas {
+        width: 100.,
+        height: 80.,
+        moving: true,
+    });
+    let drew = || run.ext.logs().iter().filter(|l| *l == "drew").count();
+    let started = Instant::now();
+    while drew() < 5 {
+        assert!(started.elapsed() < 2000 * MS, "{:?}", run.ext.logs());
+        std::thread::sleep(2 * MS);
+    }
+    run.ext.send(Input::Painted(100 * MS));
+    // One frame may already be on its way.
+    std::thread::sleep(50 * MS);
+    let before = drew();
+    std::thread::sleep(1000 * MS);
+    let frames = drew() - before;
+    eprintln!("frames in 1 s after a 100 ms paint: {frames}");
+    // 400 ms apart: 2 or 3 in a second; 60 unpaced.
+    assert!(frames <= 4, "{frames} frames");
+}
+
 /// Fills the output queue at load (255 lines and a play), then a timer's
 /// line waits for room: the thread sits in the output wait.
 const WAITING_FOR_ROOM: &str = "
@@ -878,34 +1285,6 @@ fn an_overlay_that_ends_while_throttled_is_not_a_wake() {
         assert!(worker.overlay.is_none());
         assert!(wake.is_none_or(|at| at > worker.now()), "{wake:?}");
     });
-}
-
-/// A save that fails keeps the changes and is tried again, waiting longer
-/// each time.
-#[cfg(unix)]
-#[test]
-fn a_failed_save_keeps_the_changes_and_tries_again() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = Scratch::new("save-retry");
-    let data = dir.path().join("data");
-    std::fs::create_dir_all(&data).unwrap();
-    let mode = |m| std::fs::set_permissions(&data, std::fs::Permissions::from_mode(m)).unwrap();
-    mode(0o555);
-    if std::fs::write(data.join("probe"), "").is_ok() {
-        mode(0o755);
-        eprintln!("skipped: this user writes into read-only folders");
-        return;
-    }
-    let mut run = start("gentle.storage.set('a', 1);", &data);
-    run.logged("storage could not be saved", 3000 * MS);
-    mode(0o755);
-    let file = data.join(storage::FILE);
-    let started = Instant::now();
-    while std::fs::read_to_string(&file).ok().as_deref() != Some(r#"{"a":1}"#) {
-        assert!(started.elapsed() < 5000 * MS, "{:?}", run.ext.logs());
-        std::thread::sleep(10 * MS);
-    }
 }
 
 /// A storage file that can't be read isn't known to be bad: it stays where

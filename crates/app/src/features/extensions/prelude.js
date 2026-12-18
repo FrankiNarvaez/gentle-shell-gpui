@@ -95,9 +95,9 @@
       language = code;
       emit('language', { language: code });
     },
-    /** The number of shapes drawn, or -1 without a draw function. */
+    /** The number of shapes drawn, or null without a draw function. */
     draw(width, height, t, moving) {
-      if (!drawing) return -1;
+      if (!drawing) return null;
       __scene = { draw: drawing };
       __g.moving = moving;
       return __frame(width, height, t, 22, null);

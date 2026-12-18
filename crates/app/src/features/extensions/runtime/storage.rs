@@ -4,15 +4,20 @@
 //! crash mid-save leaves the previous file, never half of one.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gentle_core::extensions::check_storage;
+use gentle_core::extensions::storage::STORAGE_MAX_BYTES;
 use serde_json::{Map, Value};
 
 pub(super) const FILE: &str = "storage.json";
 pub(super) const CORRUPT: &str = "storage.json.corrupt";
+/// The largest storage file that is read: the storage limit plus a
+/// sixteenth for formatting (the host writes it compact; a person may
+/// not). A larger file is set aside unread, as a corrupt one is.
+const READ_MAX: u64 = (STORAGE_MAX_BYTES + STORAGE_MAX_BYTES / 16) as u64;
 
 /// What was stored when the extension started.
 pub(super) struct Loaded {
@@ -24,13 +29,14 @@ pub(super) struct Loaded {
     pub keep_file: bool,
 }
 
-/// `dir`'s storage. A file that isn't a JSON object or is over a storage
-/// limit is renamed [`CORRUPT`] and the storage starts empty. One that
-/// can't be read may be fine (a permission, a busy disk): it stays where it
-/// is and the storage starts empty without saving.
+/// `dir`'s storage. A file that is larger than [`READ_MAX`], isn't a JSON
+/// object or is over a storage limit is renamed [`CORRUPT`] and the
+/// storage starts empty. One that can't be read may be fine (a permission,
+/// a busy disk): it stays where it is and the storage starts empty without
+/// saving.
 pub(super) fn load(dir: &Path) -> Loaded {
     let path = dir.join(FILE);
-    let problem = match fs::read(&path) {
+    let problem = match read_capped(&path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Loaded {
                 map: Map::new(),
@@ -47,7 +53,8 @@ pub(super) fn load(dir: &Path) -> Loaded {
                 keep_file: true,
             };
         }
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+        Ok(None) => format!("{FILE} is larger than {} KiB", READ_MAX / 1024),
+        Ok(Some(bytes)) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(map)) => match check_storage(&map) {
                 Ok(()) => {
                     return Loaded {
@@ -74,6 +81,16 @@ pub(super) fn load(dir: &Path) -> Loaded {
         problem: Some(format!("{problem}: {note}, starting empty")),
         keep_file,
     }
+}
+
+/// The file at `path` when it has at most [`READ_MAX`] bytes; `None`
+/// (having read no more than one byte past them) when it is larger.
+fn read_capped(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(READ_MAX + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= READ_MAX).then_some(bytes))
 }
 
 /// Writes `map` as `dir`'s storage, atomically.
