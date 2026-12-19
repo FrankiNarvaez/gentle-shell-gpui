@@ -305,7 +305,7 @@ impl NoticeQueue {
     /// visible, a replaced visible one included (its timeout restarts).
     pub fn post(&mut self, extension: &str, id: &str, notice: Notice) -> Vec<NoticeKey> {
         let key = NoticeKey::new(extension, id);
-        let mut shown = Vec::new();
+        let mut moved_from = None;
         for placement in [Placement::Center, Placement::Corner] {
             let lane = self.lane_mut(placement);
             let Some((entry, visible)) = lane.find_mut(&key) else {
@@ -316,7 +316,7 @@ impl NoticeQueue {
                 return if visible { vec![key] } else { Vec::new() };
             }
             lane.take(&key);
-            shown = self.promote(placement);
+            moved_from = Some(placement);
             break;
         }
         self.next_seq += 1;
@@ -326,11 +326,18 @@ impl NoticeQueue {
             seq: self.next_seq,
         };
         let lane = self.lane_mut(entry.notice.placement);
-        if lane.visible.len() < lane.slots {
+        let placed = lane.visible.len() < lane.slots;
+        if placed {
             lane.visible.push(entry);
-            shown.push(key);
         } else {
             lane.waiting.push_back(entry);
+        }
+        // A moved notice counts in its new placement before its old one
+        // promotes, and before the waiting cap (as when it promoted first).
+        let mut shown = moved_from.map_or_else(Vec::new, |from| self.promote(from));
+        if placed {
+            shown.push(key);
+        } else {
             self.cap_waiting(extension);
         }
         shown
@@ -537,6 +544,23 @@ mod tests {
         // a and b each show one notice; b's waited first.
         assert_eq!(q.close("c", "c1").unwrap().shown, vec![key("b", "b2")]);
         assert_eq!(titles(q.corners()), ["b1", "c2", "b2"]);
+    }
+
+    #[test]
+    fn a_moved_notice_counts_in_its_new_placement_when_its_old_slot_frees() {
+        let mut q = NoticeQueue::default();
+        q.post("a", "x", corner("x"));
+        q.post("b", "b1", corner("b1"));
+        q.post("c", "c1", corner("c1"));
+        q.post("b", "b2", corner("b2"));
+        q.post("a", "a2", corner("a2"));
+        // Once x shows in the center, a and b each show one; b's waited first.
+        assert_eq!(
+            q.post("a", "x", center("X")),
+            vec![key("b", "b2"), key("a", "x")]
+        );
+        assert_eq!(titles(q.corners()), ["b1", "c1", "b2"]);
+        assert_eq!(q.center().map(|e| e.notice.title.as_str()), Some("X"));
     }
 
     #[test]
