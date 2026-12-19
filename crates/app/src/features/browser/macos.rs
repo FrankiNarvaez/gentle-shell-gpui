@@ -321,57 +321,87 @@ impl LeaderMonitor {
     }
 }
 
-/// The page's editing shortcuts (⌘C, ⌘V…; `PageEdit`), sent to it while it
-/// has the keyboard. GPUI's view answers ⌘ keys before the page does, by
-/// its own focus, which a click in the page leaves on the composer (#1199).
+/// The page's editing shortcuts (⌘C, ⌘V…; `PageEdit`) while it has the
+/// keyboard. GPUI's view answers ⌘ keys before the page does, by its own
+/// focus, which a click in the page leaves on the composer (#1199); and the
+/// app has no Edit menu to perform them.
+///
+/// So the page is handed the chord itself (`keyDown:`), which its `keydown`
+/// handlers see, and the app never does. WebKit hands a key event the page
+/// didn't use back through `[NSApp sendEvent:]` (WebViewImpl's
+/// `doneWithKeyEvent`), the same event, which comes past this monitor again:
+/// that marks the page didn't use it, so its edit is performed then. A page
+/// that calls `preventDefault` gets nothing more. The edit only ever follows
+/// the user's own chord: a page can't ask for one. WebKit answers key events
+/// in order, and a chord it is handing back must not be handed to the page
+/// again (WebKit would pass it up the responder chain, to GPUI), so every
+/// unanswered chord is kept (`PendingEdits`), not just the last one.
 struct EditMonitor(objc2::rc::Retained<objc2::runtime::AnyObject>);
 
 impl EditMonitor {
     fn install(webview: &wry::WebView) -> Option<Self> {
-        use gentle_core::browser::{PageEdit, page_edit};
-        use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags as Flags};
+        use gentle_core::browser::{PageEdit, PageEditStep, PendingEdits, page_edit};
+        use objc2::Message as _;
+        use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags as Flags};
         use wry::WebViewExtMacOS as _;
         let mtm = objc2::MainThreadMarker::new()?;
         let view = webview.webview();
+        // The chords handed to the page, kept (so their address isn't
+        // reused) until WebKit answers them.
+        let pending =
+            std::cell::RefCell::new(PendingEdits::<objc2::rc::Retained<NSEvent>>::default());
         let block = block2::RcBlock::new(move |ptr: NonNull<NSEvent>| {
             // SAFETY: AppKit lends the event for this synchronous callback.
             let event = unsafe { ptr.as_ref() };
             let flags = event.modifierFlags();
-            if let Some(window) = view.window()
-                && event
+            let ready = view.window().is_some_and(|window| {
+                event
                     .window(mtm)
                     .as_deref()
                     .is_some_and(|w| std::ptr::eq(w, &*window))
-                && !view.isHiddenOrHasHiddenAncestor()
-                && page_is_responder(&view, &window)
-                && !composing(&window)
-                && let Some(chars) = event.charactersIgnoringModifiers()
-                && let Some(edit) = page_edit(
+                    && !view.isHiddenOrHasHiddenAncestor()
+                    && page_is_responder(&view, &window)
+                    && !composing(&window)
+            });
+            let chord = event.charactersIgnoringModifiers().and_then(|chars| {
+                page_edit(
                     &chars.to_string(),
                     flags.contains(Flags::Command),
                     flags.contains(Flags::Shift),
                     flags.contains(Flags::Control),
                     flags.contains(Flags::Option),
                 )
-            {
-                let action = match edit {
-                    PageEdit::Copy => objc2::sel!(copy:),
-                    PageEdit::Cut => objc2::sel!(cut:),
-                    PageEdit::Paste => objc2::sel!(paste:),
-                    PageEdit::SelectAll => objc2::sel!(selectAll:),
-                    PageEdit::Undo => objc2::sel!(undo:),
-                    PageEdit::Redo => objc2::sel!(redo:),
-                };
-                // To the first responder, which is the page or inside it.
-                // SAFETY: on the main thread; `action` takes a sender.
-                let sent = unsafe {
-                    NSApplication::sharedApplication(mtm).sendAction_to_from(action, None, None)
-                };
-                if sent {
-                    return std::ptr::null_mut();
+            });
+            // The borrow ends here: handing the page the key may bring
+            // events back into this monitor.
+            let step = pending.borrow_mut().key(
+                |kept| std::ptr::eq(&**kept, event),
+                || event.retain(),
+                chord,
+                ready,
+            );
+            match step {
+                PageEditStep::Pass => return ptr.as_ptr(),
+                PageEditStep::Deliver(_) => view.keyDown(event),
+                PageEditStep::Perform(edit) => {
+                    let action = match edit {
+                        PageEdit::Copy => objc2::sel!(copy:),
+                        PageEdit::Cut => objc2::sel!(cut:),
+                        PageEdit::Paste => objc2::sel!(paste:),
+                        PageEdit::SelectAll => objc2::sel!(selectAll:),
+                        PageEdit::Undo => objc2::sel!(undo:),
+                        PageEdit::Redo => objc2::sel!(redo:),
+                    };
+                    // From the page up its responder chain: the page answers
+                    // copy, cut, paste and select all; its window, undo and
+                    // redo (WebKit keeps its undo steps there).
+                    // SAFETY: on the main thread; `action` takes a sender.
+                    unsafe { view.tryToPerform_with(action, None) };
                 }
+                PageEditStep::Discard => {}
             }
-            ptr.as_ptr()
+            // The app never gets the chord: GPUI would paste in the composer.
+            std::ptr::null_mut()
         });
         unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
