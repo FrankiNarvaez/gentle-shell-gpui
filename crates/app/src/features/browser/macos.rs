@@ -41,6 +41,7 @@ pub(super) fn host(window: &Window) -> Result<Host, String> {
 
 pub(super) struct NativeView {
     _leader: Option<LeaderMonitor>,
+    _edits: Option<EditMonitor>,
     /// Shared with what waits for WebKit to be done with a page in full
     /// screen: its drop, and showing it where it was asked meanwhile.
     webview: std::rc::Rc<wry::WebView>,
@@ -88,6 +89,7 @@ impl NativeView {
         round_corners(&webview);
         Ok(Self {
             _leader: None,
+            _edits: EditMonitor::install(&webview),
             webview: std::rc::Rc::new(webview),
             wanted: Default::default(),
             host: host.0,
@@ -316,6 +318,71 @@ impl LeaderMonitor {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
         }
         .map(Self)
+    }
+}
+
+/// The page's editing shortcuts (⌘C, ⌘V…; `PageEdit`), sent to it while it
+/// has the keyboard. GPUI's view answers ⌘ keys before the page does, by
+/// its own focus, which a click in the page leaves on the composer (#1199).
+struct EditMonitor(objc2::rc::Retained<objc2::runtime::AnyObject>);
+
+impl EditMonitor {
+    fn install(webview: &wry::WebView) -> Option<Self> {
+        use gentle_core::browser::{PageEdit, page_edit};
+        use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags as Flags};
+        use wry::WebViewExtMacOS as _;
+        let mtm = objc2::MainThreadMarker::new()?;
+        let view = webview.webview();
+        let block = block2::RcBlock::new(move |ptr: NonNull<NSEvent>| {
+            // SAFETY: AppKit lends the event for this synchronous callback.
+            let event = unsafe { ptr.as_ref() };
+            let flags = event.modifierFlags();
+            if let Some(window) = view.window()
+                && event
+                    .window(mtm)
+                    .as_deref()
+                    .is_some_and(|w| std::ptr::eq(w, &*window))
+                && !view.isHiddenOrHasHiddenAncestor()
+                && page_is_responder(&view, &window)
+                && !composing(&window)
+                && let Some(chars) = event.charactersIgnoringModifiers()
+                && let Some(edit) = page_edit(
+                    &chars.to_string(),
+                    flags.contains(Flags::Command),
+                    flags.contains(Flags::Shift),
+                    flags.contains(Flags::Control),
+                    flags.contains(Flags::Option),
+                )
+            {
+                let action = match edit {
+                    PageEdit::Copy => objc2::sel!(copy:),
+                    PageEdit::Cut => objc2::sel!(cut:),
+                    PageEdit::Paste => objc2::sel!(paste:),
+                    PageEdit::SelectAll => objc2::sel!(selectAll:),
+                    PageEdit::Undo => objc2::sel!(undo:),
+                    PageEdit::Redo => objc2::sel!(redo:),
+                };
+                // To the first responder, which is the page or inside it.
+                // SAFETY: on the main thread; `action` takes a sender.
+                let sent = unsafe {
+                    NSApplication::sharedApplication(mtm).sendAction_to_from(action, None, None)
+                };
+                if sent {
+                    return std::ptr::null_mut();
+                }
+            }
+            ptr.as_ptr()
+        });
+        unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+        }
+        .map(Self)
+    }
+}
+
+impl Drop for EditMonitor {
+    fn drop(&mut self) {
+        unsafe { objc2_app_kit::NSEvent::removeMonitor(&self.0) };
     }
 }
 

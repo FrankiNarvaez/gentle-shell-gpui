@@ -626,12 +626,73 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
     }
 }
 
+/// An editing shortcut a page takes while it has the keyboard (#1199). On
+/// macOS the page is a view inside the app's window, so without this the
+/// app's own ⌘C / ⌘V (the composer's) would answer them instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageEdit {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    Undo,
+    Redo,
+}
+
+/// The editing shortcut `key` makes with these modifiers, if it is one:
+/// ⌘ with C, X, V, A or Z, and ⇧⌘Z, with nothing else held.
+pub fn page_edit(
+    key: &str,
+    command: bool,
+    shift: bool,
+    control: bool,
+    alt: bool,
+) -> Option<PageEdit> {
+    if !command || control || alt {
+        return None;
+    }
+    match (key.to_ascii_lowercase().as_str(), shift) {
+        ("c", false) => Some(PageEdit::Copy),
+        ("x", false) => Some(PageEdit::Cut),
+        ("v", false) => Some(PageEdit::Paste),
+        ("a", false) => Some(PageEdit::SelectAll),
+        ("z", false) => Some(PageEdit::Undo),
+        ("z", true) => Some(PageEdit::Redo),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn args(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_page_with_the_keyboard_takes_its_editing_shortcuts() {
+        let command = |key: &str, shift: bool| page_edit(key, true, shift, false, false);
+        assert_eq!(command("c", false), Some(PageEdit::Copy));
+        assert_eq!(command("x", false), Some(PageEdit::Cut));
+        assert_eq!(command("v", false), Some(PageEdit::Paste));
+        assert_eq!(command("a", false), Some(PageEdit::SelectAll));
+        assert_eq!(command("z", false), Some(PageEdit::Undo));
+        assert_eq!(command("z", true), Some(PageEdit::Redo));
+        // AppKit reports ⇧⌘Z's key as a capital.
+        assert_eq!(command("Z", true), Some(PageEdit::Redo));
+    }
+
+    #[test]
+    fn other_chords_stay_with_the_app() {
+        // Without ⌘, with another modifier, or another key.
+        assert_eq!(page_edit("v", false, false, false, false), None);
+        assert_eq!(page_edit("v", true, false, true, false), None);
+        assert_eq!(page_edit("v", true, false, false, true), None);
+        assert_eq!(page_edit("v", true, true, false, false), None);
+        assert_eq!(page_edit("l", true, false, false, false), None);
+        assert_eq!(page_edit("t", true, false, false, false), None);
+        assert_eq!(page_edit("", true, false, false, false), None);
     }
 
     /// A parked page is only ended between operations: the slowest answer
