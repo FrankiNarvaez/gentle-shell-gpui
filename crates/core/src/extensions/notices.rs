@@ -203,7 +203,9 @@ impl NoticeKey {
 pub struct Entry {
     pub key: NoticeKey,
     pub notice: Notice,
-    /// Posting order, kept when replaced: finds an extension's oldest.
+    /// Posting order: finds an extension's oldest. A replacement with the
+    /// same placement keeps it; moving to another placement counts as a
+    /// new posting.
     seq: u64,
 }
 
