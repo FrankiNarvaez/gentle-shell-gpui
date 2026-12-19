@@ -340,7 +340,8 @@ impl LeaderMonitor {
 /// WebKit tells a key the page didn't use by the command it makes (`noop:`
 /// for a chord) reaching the end of the responder chain; GPUI's view, next
 /// after the page, keeps every command, so the chord's goes past it
-/// (`EditRelay`).
+/// (`EditRelay`). A chord the page had when the app took the keyboard
+/// (`give_keyboard_to`) is dropped when it comes back.
 struct EditMonitor {
     monitor: objc2::rc::Retained<objc2::runtime::AnyObject>,
     relay: objc2::rc::Retained<EditRelay>,
@@ -358,9 +359,16 @@ impl EditMonitor {
         let pending: Kept = Default::default();
         let relay = EditRelay::new(mtm, pending.clone(), host);
         let (page, link) = (view.clone(), relay.clone());
+        let taken = std::cell::Cell::new(KEYBOARD_TAKEN.get());
         let block = block2::RcBlock::new(move |ptr: NonNull<NSEvent>| {
             // SAFETY: AppKit lends the event for this synchronous callback.
             let event = unsafe { ptr.as_ref() };
+            // The app took the keyboard since the last key: the chords the
+            // page has are no longer the person's for it.
+            let now_taken = KEYBOARD_TAKEN.get();
+            if taken.replace(now_taken) != now_taken {
+                pending.borrow_mut().lose_keyboard();
+            }
             let flags = event.modifierFlags();
             let ready = view.window().is_some_and(|window| {
                 event
@@ -384,8 +392,8 @@ impl EditMonitor {
             // events back into this monitor.
             let step = pending.borrow_mut().key(
                 |kept| std::ptr::eq(&**kept, event),
-                |kept| event.timestamp() > kept.timestamp(),
                 || event.retain(),
+                std::time::Duration::from_secs_f64(event.timestamp()),
                 chord,
                 ready,
             );
@@ -443,7 +451,7 @@ struct EditRelayIvars {
 objc2::define_class!(
     /// The page's next responder once it has been handed a chord: what the
     /// page passes up goes on to GPUI's view, except a waiting chord's
-    /// commands, which go past it (`PendingEdits::command`).
+    /// `noop:`, which goes past it (`PendingEdits::command`).
     #[unsafe(super(objc2_app_kit::NSResponder))]
     #[thread_kind = objc2::MainThreadOnly]
     #[ivars = EditRelayIvars]
@@ -463,7 +471,16 @@ objc2::define_class!(
                 objc2::rc::Retained::as_ptr(&next).cast(),
                 self.ivars().host.as_ptr(),
             );
-            let to = if is_host && self.ivars().pending.borrow().command() {
+            // The command's name (a chord's is `noop:`), and the time on the
+            // clock NSEvent's timestamps use.
+            let name = command.name().to_str().unwrap_or_default();
+            let now = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+            let past = self
+                .ivars()
+                .pending
+                .borrow()
+                .command(name, std::time::Duration::from_secs_f64(now));
+            let to = if is_host && past {
                 // SAFETY: as above.
                 unsafe { next.nextResponder() }
             } else {
@@ -630,6 +647,11 @@ fn after_full_screen<T: objc2::Message + 'static>(
     }
 }
 
+thread_local! {
+    /// How many times `give_keyboard_to` took the keyboard (main thread).
+    static KEYBOARD_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Make GPUI's view (`ns_view`) the window's first responder again. AppKit
 /// sends keys to the first responder; a click in a web page makes the page
 /// it, and GPUI's view never asks for it back on its own clicks, so typing
@@ -643,6 +665,7 @@ fn give_keyboard_to(ns_view: NonNull<std::ffi::c_void>) {
         .as_deref()
         .is_some_and(|responder| std::ptr::eq(responder, &**view));
     if !is_view {
+        KEYBOARD_TAKEN.set(KEYBOARD_TAKEN.get() + 1);
         window.makeFirstResponder(Some(view));
     }
 }
