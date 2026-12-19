@@ -564,22 +564,30 @@ impl<'a> Worker<'a> {
     }
 
     /// New settings, then a new language, each while the extension may be
-    /// called; what can't run yet stays in its latest-value slot.
+    /// called, until neither changed again during those calls; what can't
+    /// run yet stays in its latest-value slot.
     fn apply_state(&mut self) {
-        let settings = self
-            .may_call()
-            .then(|| lock(&self.outbox.shared.latest).settings.take())
-            .flatten();
-        if let Some(values) = settings {
-            let values = resolve(&self.decls, &Value::Object(values));
-            self.call(Call::Event("settings"), |engine| engine.settings(&values));
-        }
-        let language = self
-            .may_call()
-            .then(|| lock(&self.outbox.shared.latest).language.take())
-            .flatten();
-        if let Some(code) = language {
-            self.call(Call::Event("language"), |engine| engine.language(&code));
+        loop {
+            let settings = self
+                .may_call()
+                .then(|| lock(&self.outbox.shared.latest).settings.take())
+                .flatten();
+            let ran_settings = settings.is_some();
+            if let Some(values) = settings {
+                let values = resolve(&self.decls, &Value::Object(values));
+                self.call(Call::Event("settings"), |engine| engine.settings(&values));
+            }
+            let language = self
+                .may_call()
+                .then(|| lock(&self.outbox.shared.latest).language.take())
+                .flatten();
+            let ran_language = language.is_some();
+            if let Some(code) = language {
+                self.call(Call::Event("language"), |engine| engine.language(&code));
+            }
+            if !ran_settings && !ran_language {
+                return;
+            }
         }
     }
 

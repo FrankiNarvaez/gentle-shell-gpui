@@ -450,7 +450,9 @@ fn promise_jobs_run_and_an_endless_chain_is_billed_and_disabled() {
     run.logged("x", 2000 * MS);
 
     let mut run = start(
-        "gentle.every(10, () => { const loop = () => Promise.resolve().then(loop); loop(); });",
+        // Each job queues the next and returns nothing, so no promise waits on
+        // another and memory stays flat: only the CPU budget can end it.
+        "gentle.every(10, () => { const loop = () => { Promise.resolve().then(loop); }; loop(); });",
         dir.path(),
     );
     assert_eq!(overrun(&run.disabled(5000 * MS)), Budget::Handler);
@@ -860,35 +862,83 @@ fn an_uncaught_null_is_out_of_memory() {
     );
 }
 
+/// Fills the output queue at load, so the next call's outputs wait for room:
+/// the thread is held right after that call until the test takes outputs.
+const HELD_AFTER_NEXT_CALL: &str = "
+    gentle.on('command', e => gentle.log(e.id + ' n=' + gentle.settings.n));
+    gentle.on('settings', e => gentle.log('settings n=' + e.values.n));
+    for (let i = 0; i < 256; i++) gentle.log('fill ' + i);";
+
+const DECLARES_N: &str = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0",
+    "settings": [{ "id": "n", "type": "number", "title": "N", "default": 0 }] }"#;
+
+impl Running {
+    /// Until the call that logged `line` has ended and the thread waits for
+    /// room for its outputs, taking nothing.
+    fn held_after(&self, line: &str) {
+        let started = Instant::now();
+        while !self.ext.logs().iter().any(|l| l == line) || self.ext.outputs.len() < OUTPUT_QUEUE {
+            assert!(started.elapsed() < 2000 * MS, "{:?}", self.ext.logs());
+            std::thread::sleep(2 * MS);
+        }
+    }
+
+    /// The `settings` and `b` lines of the log, once `b` ran.
+    fn settings_then_b(&mut self) -> Vec<String> {
+        self.logged("b n=", 2000 * MS);
+        self.ext
+            .logs()
+            .into_iter()
+            .filter(|l| l.starts_with("settings") || l.starts_with("b "))
+            .collect()
+    }
+
+    fn set_n(&self, n: u64) {
+        self.ext.send(Input::Settings(
+            [("n".to_string(), json!(n))].into_iter().collect(),
+        ));
+    }
+}
+
 /// Settings that arrive while a command runs reach the extension before the
 /// command queued behind it.
 #[test]
 fn settings_that_arrive_during_an_event_apply_before_the_next_one() {
     let dir = Scratch::new("settings-between");
-    let manifest = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0",
-        "settings": [{ "id": "n", "type": "number", "title": "N", "default": 0 }] }"#;
-    let code = "
-        gentle.on('command', e => {
-            if (e.id === 'a') { const s = gentle.uptime(); while (gentle.uptime() - s < 40) {} }
-            gentle.log(e.id + ' n=' + gentle.settings.n);
-        });
-        gentle.on('settings', e => gentle.log('settings n=' + e.values.n));
-        gentle.log('ready');";
-    let mut run = start_full(manifest, code, dir.path(), Map::new(), Instant::now());
-    run.logged("ready", 2000 * MS);
-    // Within `a`'s 40 ms (its budget is 50 ms).
+    let mut run = start_full(
+        DECLARES_N,
+        HELD_AFTER_NEXT_CALL,
+        dir.path(),
+        Map::new(),
+        Instant::now(),
+    );
+    run.held_after("fill 255");
     run.ext.send(Input::Command { id: "a".into() });
-    std::thread::sleep(15 * MS);
+    run.held_after("a n=0");
     run.ext.send(Input::Command { id: "b".into() });
-    run.ext.send(Input::Settings(
-        [("n".to_string(), json!(3))].into_iter().collect(),
-    ));
-    run.logged("b n=", 2000 * MS);
-    let lines: Vec<String> = run
-        .ext
-        .logs()
-        .into_iter()
-        .filter(|l| l.starts_with("settings") || l.starts_with("b "))
-        .collect();
-    assert_eq!(lines, ["settings n=3", "b n=3"]);
+    run.set_n(3);
+    assert_eq!(run.settings_then_b(), ["settings n=3", "b n=3"]);
+}
+
+/// Settings that arrive while a settings handler runs also come before the
+/// next queued event.
+#[test]
+fn settings_that_arrive_during_a_settings_handler_apply_before_the_next_event() {
+    let dir = Scratch::new("settings-during-settings");
+    let mut run = start_full(
+        DECLARES_N,
+        HELD_AFTER_NEXT_CALL,
+        dir.path(),
+        Map::new(),
+        Instant::now(),
+    );
+    run.held_after("fill 255");
+    run.set_n(1);
+    run.held_after("settings n=1");
+    run.ext.send(Input::Command { id: "b".into() });
+    run.set_n(2);
+    assert_eq!(
+        run.settings_then_b(),
+        ["settings n=1", "settings n=2", "b n=2"]
+    );
 }
