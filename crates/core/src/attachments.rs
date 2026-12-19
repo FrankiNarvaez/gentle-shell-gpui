@@ -385,7 +385,13 @@ pub fn skill_command(message: &str, read: impl FnOnce(&Path) -> Option<String>) 
         if args.is_empty() || args != args.trim() {
             return None;
         }
-        format!("/skill:{name} {args}")
+        // Only an `Attached files:` block: it keeps its blank line, so the
+        // command typed is `/skill:name` alone ([`split_files`]).
+        if typed(args).is_empty() {
+            format!("/skill:{name}\n\n{args}")
+        } else {
+            format!("/skill:{name} {args}")
+        }
     };
     parse_skill_block(message, &command)
         .is_some()
@@ -412,12 +418,19 @@ fn skill_file(content: &str) -> (Option<String>, String) {
         .lines()
         .find_map(|line| line.strip_prefix("name:"))
         .map(|value| {
+            // As YAML reads it: a quoted name ends at its quote, a plain one
+            // at a `#` that starts a comment (at its start or after a space).
             let value = value.trim();
-            ['"', '\'']
-                .into_iter()
-                .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
-                .unwrap_or(value)
-                .to_string()
+            match value.strip_prefix(['"', '\'']) {
+                Some(quoted) => quoted
+                    .split_once(&value[..1])
+                    .map_or(value, |(name, _)| name),
+                None => value
+                    .match_indices('#')
+                    .find(|&(at, _)| at == 0 || value[..at].ends_with([' ', '\t']))
+                    .map_or(value, |(at, _)| value[..at].trim_end()),
+            }
+            .to_string()
         })
         .filter(|name| !name.is_empty());
     (name, normalized[end + 4..].trim().to_string())
@@ -1027,6 +1040,13 @@ mod tests {
         let rebuilt = command(&files, Some(SKILL_FILE)).unwrap();
         assert_eq!(rebuilt, "/skill:docs look\n\nAttached files:\n- a.pdf");
         assert!(parse_skill_block(&files, &rebuilt).is_some());
+        // Only the files after it: the block keeps its blank line, so the
+        // typed command is `/skill:docs` alone.
+        let only_files = format!("{EXPANDED}\n\nAttached files:\n- a.pdf");
+        let rebuilt = command(&only_files, Some(SKILL_FILE)).unwrap();
+        assert_eq!(rebuilt, "/skill:docs\n\nAttached files:\n- a.pdf");
+        assert_eq!(typed(&rebuilt), "/skill:docs");
+        assert!(parse_skill_block(&only_files, &rebuilt).is_some());
         // Pi normalizes line ends and the BOM, and trims the body.
         let crlf = format!("\u{feff}{}  \n", SKILL_FILE.replace('\n', "\r\n"));
         assert_eq!(
@@ -1060,6 +1080,32 @@ mod tests {
         assert_eq!(
             command(&named, Some(&quoted)).as_deref(),
             Some("/skill:guide")
+        );
+        // A YAML comment after the name is not part of it; a `#` inside it is.
+        for line in [
+            "name: guide # c",
+            "name: guide\t# c",
+            "name: \"guide\" # c",
+            "name: 'guide' # c",
+        ] {
+            let commented = SKILL_FILE.replace("name: docs", line);
+            assert_eq!(
+                command(&named, Some(&commented)).as_deref(),
+                Some("/skill:guide"),
+                "{line:?}"
+            );
+        }
+        let hash = SKILL_FILE.replace("name: docs", "name: guide#x");
+        let hashed = EXPANDED.replace("name=\"docs\"", "name=\"guide#x\"");
+        assert_eq!(
+            command(&hashed, Some(&hash)).as_deref(),
+            Some("/skill:guide#x")
+        );
+        // A name that is only a comment is none: the folder's.
+        let comment = SKILL_FILE.replace("name: docs", "name: # c");
+        assert_eq!(
+            command(EXPANDED, Some(&comment)).as_deref(),
+            Some("/skill:docs")
         );
         // No name in the front matter: the folder's.
         let unnamed = SKILL_FILE.replace("name: docs\n", "");

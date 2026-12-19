@@ -350,10 +350,19 @@ impl SessionView {
                     continue;
                 }
                 let shown = gentle_core::attachments::mixed_attachment_text(text, images.len());
-                // The body fits in the message; front matter is the rest.
-                let limit = shown.len() as u64 + SKILL_FRONT_MATTER;
+                // The body fits in the message, each line feed of it a CRLF
+                // at most on disk; front matter is the rest.
+                let limit = (shown.len() + shown.matches('\n').count()) as u64 + SKILL_FRONT_MATTER;
                 let Some(command) = gentle_core::attachments::skill_command(shown, |path| {
-                    attachments::read_skill_file(path, limit)
+                    // Pi names the file as its backend sees it (in WSL, a
+                    // Linux path): read it where this computer sees it.
+                    let host = match &self.runs_on {
+                        Some(backend) => {
+                            std::path::PathBuf::from(backend.host_path(&path.to_string_lossy()))
+                        }
+                        None => path.to_path_buf(),
+                    };
+                    attachments::read_skill_file(&host, limit)
                 }) else {
                     continue;
                 };

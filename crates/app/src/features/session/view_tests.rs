@@ -4445,6 +4445,11 @@ fn confirmed_skill_rows_weigh_independent_of_body(cx: &mut TestAppContext) {
 /// A skill file in a folder of the test's own (`dir`, removed by the test),
 /// and Pi's expansion of `/skill:docs` from it, as a prompt carries it.
 fn skill_fixture(tag: &str) -> (std::path::PathBuf, String) {
+    skill_fixture_with(tag, "# Docs\n\nLoaded body.", "\n")
+}
+
+/// [`skill_fixture`] with `body`, the file's lines ending in `eol`.
+fn skill_fixture_with(tag: &str, body: &str, eol: &str) -> (std::path::PathBuf, String) {
     let dir = std::env::temp_dir().join(format!("gs-skill-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let folder = dir.join("docs");
@@ -4452,11 +4457,11 @@ fn skill_fixture(tag: &str) -> (std::path::PathBuf, String) {
     let file = folder.join("SKILL.md");
     std::fs::write(
         &file,
-        "---\nname: docs\ndescription: Docs.\n---\n\n# Docs\n\nLoaded body.\n",
+        format!("---\nname: docs\ndescription: Docs.\n---\n\n{body}\n").replace('\n', eol),
     )
     .unwrap();
     let envelope = format!(
-        "<skill name=\"docs\" location=\"{}\">\nReferences are relative to {}.\n\n# Docs\n\nLoaded body.\n</skill>",
+        "<skill name=\"docs\" location=\"{}\">\nReferences are relative to {}.\n\n{body}\n</skill>",
         file.display(),
         folder.display()
     );
@@ -4500,6 +4505,34 @@ fn a_skill_expansion_from_history_is_its_skill_row(cx: &mut TestAppContext) {
     assert_eq!(
         copied(cx, "user-text-1", "copy-message-1"),
         Some(lookalike.clone())
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #1399: a large skill file with CRLF line ends, larger on disk than the
+/// LF body its expansion holds, is still read: its expansion from history
+/// copies as the command.
+#[gpui::test]
+fn a_large_crlf_skill_from_history_is_its_skill_row(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    let body = vec!["x"; 70_000].join("\n");
+    let (dir, envelope) = skill_fixture_with("crlf", &body, "\r\n");
+    view.update(cx, |view, cx| {
+        view.apply_messages(&[serde_json::json!({
+            "role": "user",
+            "content": format!("{envelope}\n\nlook"),
+        })]);
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("user-text-0").expect("the typed args");
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    click(cx, "copy-message-0");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("/skill:docs look".into())
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
