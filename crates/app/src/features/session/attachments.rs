@@ -128,16 +128,28 @@ pub fn load_path(
 /// The skill file a sent message names, read to tell Pi's expansion of it
 /// from a lookalike ([`gentle_core::attachments::skill_command`]). The path is
 /// message text: only an absolute path to a regular file of at most `limit`
-/// bytes is read, never a device, a pipe or a huge file.
+/// bytes is read, never a device, a pipe or a huge file. The file is opened
+/// once and judged by that handle, so a file swapped in after the check is
+/// not read past `limit`.
 pub fn read_skill_file(path: &Path, limit: u64) -> Option<String> {
+    use std::io::Read as _;
     if !path.is_absolute() {
         return None;
     }
-    let metadata = std::fs::metadata(path).ok()?;
+    // Stat before opening: opening a pipe blocks.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    let mut content = String::new();
+    file.take(limit.saturating_add(1))
+        .read_to_string(&mut content)
+        .ok()?;
+    (content.len() as u64 <= limit).then_some(content)
 }
 
 /// `path` with links and `.`/`..` resolved, as far as the disk allows: the
@@ -450,6 +462,21 @@ mod tests {
 
         assert_eq!(human_size(2048), "2.0 KB");
         assert_eq!(human_size(3 * 1024 * 1024), "3.0 MB");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #1399: a skill file is read only by absolute path, only when it is a
+    /// regular file of at most `limit` bytes.
+    #[test]
+    fn a_skill_file_is_read_only_when_bounded() {
+        let dir = temp_dir("skill");
+        let file = dir.join("SKILL.md");
+        std::fs::write(&file, "skill").unwrap();
+        assert_eq!(read_skill_file(&file, 5).as_deref(), Some("skill"));
+        assert_eq!(read_skill_file(&file, 4), None);
+        assert_eq!(read_skill_file(Path::new("SKILL.md"), 5), None);
+        assert_eq!(read_skill_file(&dir, u64::MAX), None);
+        assert_eq!(read_skill_file(&dir.join("missing.md"), 5), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

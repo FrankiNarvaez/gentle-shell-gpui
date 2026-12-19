@@ -339,7 +339,14 @@ impl SessionView {
                 let Item::User { text, images } = item else {
                     continue;
                 };
-                if self.live.confirmed(ix, item).is_some() {
+                // The echo of a command sent idle is confirmed against that
+                // command (`refresh_live`), which Copy keeps as typed.
+                let idle_echo = self
+                    .live
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.idle && p.base == ix);
+                if idle_echo || self.live.confirmed(ix, item).is_some() {
                     continue;
                 }
                 let shown = gentle_core::attachments::mixed_attachment_text(text, images.len());

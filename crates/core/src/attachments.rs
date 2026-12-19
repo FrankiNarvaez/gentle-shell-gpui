@@ -355,7 +355,8 @@ pub fn parse_skill_block<'a>(message: &'a str, original: &str) -> Option<SkillBl
 /// confirm it came from (a message read back from history, or queued while a
 /// turn ran): only when the whole message is the expansion Pi makes of the
 /// skill file its `location` names, as `read` loads it (`None` when it
-/// cannot). A message that only looks like one has no command.
+/// cannot), under the name Pi gives that skill. A message that only looks
+/// like one has no command.
 pub fn skill_command(message: &str, read: impl FnOnce(&Path) -> Option<String>) -> Option<String> {
     static HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"\A<skill name="([^"\n]+)" location="([^"\n]+)">\n"#)
@@ -363,8 +364,13 @@ pub fn skill_command(message: &str, read: impl FnOnce(&Path) -> Option<String>) 
     });
     let caps = HEADER.captures(message)?;
     let (header, name, location) = (caps.get(0)?.as_str(), &caps[1], &caps[2]);
-    let base = Path::new(location).parent()?.to_str()?;
-    let body = skill_file_body(&read(Path::new(location))?);
+    let folder = Path::new(location).parent()?;
+    let base = folder.to_str()?;
+    let (own, body) = skill_file(&read(Path::new(location))?);
+    // Pi's `loadSkillFromFile`: the front matter's name, or the folder's.
+    if name != own.as_deref().or_else(|| folder.file_name()?.to_str())? {
+        return None;
+    }
     // As Pi's `_expandSkillCommand` builds it.
     let envelope = format!("{header}References are relative to {base}.\n\n{body}\n</skill>");
     let rest = message.strip_prefix(envelope.as_str())?;
@@ -386,18 +392,35 @@ pub fn skill_command(message: &str, read: impl FnOnce(&Path) -> Option<String>) 
         .then_some(command)
 }
 
-/// A skill file's content as Pi embeds it: line ends normalized, the BOM and
-/// the front matter off, trimmed (`stripFrontmatter(content).trim()`).
-fn skill_file_body(content: &str) -> String {
+/// A skill file as Pi reads it (`parseFrontmatter`): the front matter's
+/// non-empty `name`, if any, and the content as Pi embeds it: line ends
+/// normalized, the BOM and the front matter off, trimmed
+/// (`stripFrontmatter(content).trim()`).
+fn skill_file(content: &str) -> (Option<String>, String) {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-    let body = normalized
+    let Some(end) = normalized
         .strip_prefix("---")
         .and_then(|_| normalized[3..].find("\n---").map(|at| at + 3))
-        // Empty front matter is no front matter to Pi.
-        .filter(|&end| end > 4)
-        .map_or(normalized.as_str(), |end| &normalized[end + 4..]);
-    body.trim().to_string()
+    else {
+        return (None, normalized.trim().to_string());
+    };
+    // Empty front matter (`---\n---`) has no name, but still ends there.
+    let name = normalized
+        .get(4..end)
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix("name:"))
+        .map(|value| {
+            let value = value.trim();
+            ['"', '\'']
+                .into_iter()
+                .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
+                .unwrap_or(value)
+                .to_string()
+        })
+        .filter(|name| !name.is_empty());
+    (name, normalized[end + 4..].trim().to_string())
 }
 
 /// Sent text without the `Attached files:` block.
@@ -1014,6 +1037,41 @@ mod tests {
         let plain = EXPANDED.replace("# Docs\n\nLoaded body.", "Plain");
         assert_eq!(
             command(&plain, Some("\nPlain\n")).as_deref(),
+            Some("/skill:docs")
+        );
+    }
+
+    /// #1399: the expansion names the skill as Pi does: the front matter's
+    /// `name`, or else the folder the file is in. Any other name is a
+    /// lookalike, even with the file's body.
+    #[test]
+    fn an_expansion_names_its_skill_as_pi_does() {
+        let other = EXPANDED.replace("name=\"docs\"", "name=\"other\"");
+        assert_eq!(command(&other, Some(SKILL_FILE)), None);
+        // The front matter's name, not the folder's.
+        let guide = SKILL_FILE.replace("name: docs", "name: guide");
+        let named = EXPANDED.replace("name=\"docs\"", "name=\"guide\"");
+        assert_eq!(
+            command(&named, Some(&guide)).as_deref(),
+            Some("/skill:guide")
+        );
+        assert_eq!(command(EXPANDED, Some(&guide)), None);
+        let quoted = SKILL_FILE.replace("name: docs", "name: \"guide\"");
+        assert_eq!(
+            command(&named, Some(&quoted)).as_deref(),
+            Some("/skill:guide")
+        );
+        // No name in the front matter: the folder's.
+        let unnamed = SKILL_FILE.replace("name: docs\n", "");
+        assert_eq!(
+            command(EXPANDED, Some(&unnamed)).as_deref(),
+            Some("/skill:docs")
+        );
+        assert_eq!(command(&other, Some(&unnamed)), None);
+        // Empty front matter: the folder's name, and the body after it.
+        let plain = EXPANDED.replace("# Docs\n\nLoaded body.", "Plain");
+        assert_eq!(
+            command(&plain, Some("---\n---\nPlain\n")).as_deref(),
             Some("/skill:docs")
         );
     }

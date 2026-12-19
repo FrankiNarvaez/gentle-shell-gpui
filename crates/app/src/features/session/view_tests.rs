@@ -4504,6 +4504,31 @@ fn a_skill_expansion_from_history_is_its_skill_row(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// #1399: the echo of a skill command sent idle copies as it was typed, even
+/// when its skill file is there to rebuild the command from.
+#[gpui::test]
+fn a_live_skill_echo_copies_as_typed(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    let (dir, envelope) = skill_fixture("live");
+    view.update(cx, |view, cx| {
+        view.live
+            .expect_reply("/skill:docs   look ", Vec::new(), 0, true);
+        push_user(view, &format!("{envelope}\n\nlook"));
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("user-text-0").expect("the typed args");
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    click(cx, "copy-message-0");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("/skill:docs   look".into())
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #1399: a skill prompt queued while a turn ran (its echo cannot be
 /// confirmed) renders and copies as the skill row too.
 #[gpui::test]
