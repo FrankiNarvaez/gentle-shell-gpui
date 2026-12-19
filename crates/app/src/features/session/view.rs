@@ -80,6 +80,10 @@ fn fold_key(ix: usize, sub: usize, slot: usize) -> usize {
     (ix << 16) | (sub << 2) | slot
 }
 
+/// How much larger than a message the skill file it expanded may be when
+/// told apart from a lookalike: room for its front matter, which Pi drops.
+const SKILL_FRONT_MATTER: u64 = 64 * 1024;
+
 /// The fold key of the skill row of the message you sent at item `ix`: sub 1
 /// keeps it apart from the message's own "more lines" fold (sub 0), which a
 /// user item never gives another use.
@@ -327,6 +331,35 @@ impl SessionView {
                 }
                 same || ix < from
             });
+            // A skill expansion no live echo confirmed (read back from
+            // history, or queued while a turn ran) is the skill row too when
+            // it holds the skill file it names: read once here, as the item
+            // is derived, never per frame. A lookalike stays ordinary text.
+            for (ix, item) in (from..).zip(items.get(from..).unwrap_or_default()) {
+                let Item::User { text, images } = item else {
+                    continue;
+                };
+                if self.live.confirmed(ix, item).is_some() {
+                    continue;
+                }
+                let shown = gentle_core::attachments::mixed_attachment_text(text, images.len());
+                // The body fits in the message; front matter is the rest.
+                let limit = shown.len() as u64 + SKILL_FRONT_MATTER;
+                let Some(command) = gentle_core::attachments::skill_command(shown, |path| {
+                    attachments::read_skill_file(path, limit)
+                }) else {
+                    continue;
+                };
+                self.list.confirm_skill(ix, item, &command);
+                self.live.skills.insert(
+                    ix,
+                    ConfirmedSkill {
+                        echo: text.clone(),
+                        bubble: BubbleText::from_prompt(shown, &command),
+                        original: command,
+                    },
+                );
+            }
             // Steps fold to their quiet line by default; keep the list's
             // estimate weights in step (a running step that fails opens).
             let items = self.transcript.items.get(from..).unwrap_or_default();

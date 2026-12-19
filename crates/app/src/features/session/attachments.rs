@@ -125,6 +125,21 @@ pub fn load_path(
     Attachment::from_bytes(&name, bytes).map(Loaded::Image)
 }
 
+/// The skill file a sent message names, read to tell Pi's expansion of it
+/// from a lookalike ([`gentle_core::attachments::skill_command`]). The path is
+/// message text: only an absolute path to a regular file of at most `limit`
+/// bytes is read, never a device, a pipe or a huge file.
+pub fn read_skill_file(path: &Path, limit: u64) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
 /// `path` with links and `.`/`..` resolved, as far as the disk allows: the
 /// spelling two attachments of one file share ([`AttachedFile::canonical`]).
 /// Read here, off the UI thread, with the file; a path the disk can't resolve

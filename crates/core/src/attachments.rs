@@ -351,6 +351,55 @@ pub fn parse_skill_block<'a>(message: &'a str, original: &str) -> Option<SkillBl
     })
 }
 
+/// The `/skill:name args` command a skill expansion with no command to
+/// confirm it came from (a message read back from history, or queued while a
+/// turn ran): only when the whole message is the expansion Pi makes of the
+/// skill file its `location` names, as `read` loads it (`None` when it
+/// cannot). A message that only looks like one has no command.
+pub fn skill_command(message: &str, read: impl FnOnce(&Path) -> Option<String>) -> Option<String> {
+    static HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\A<skill name="([^"\n]+)" location="([^"\n]+)">\n"#)
+            .expect("valid skill header")
+    });
+    let caps = HEADER.captures(message)?;
+    let (header, name, location) = (caps.get(0)?.as_str(), &caps[1], &caps[2]);
+    let base = Path::new(location).parent()?.to_str()?;
+    let body = skill_file_body(&read(Path::new(location))?);
+    // As Pi's `_expandSkillCommand` builds it.
+    let envelope = format!("{header}References are relative to {base}.\n\n{body}\n</skill>");
+    let rest = message.strip_prefix(envelope.as_str())?;
+    let command = if rest.is_empty() {
+        format!("/skill:{name}")
+    } else {
+        // Pi trims the args and joins them with a blank line; a transcript
+        // read back through Pi can carry a single line feed.
+        let args = rest
+            .strip_prefix("\n\n")
+            .or_else(|| rest.strip_prefix('\n'))?;
+        if args.is_empty() || args != args.trim() {
+            return None;
+        }
+        format!("/skill:{name} {args}")
+    };
+    parse_skill_block(message, &command)
+        .is_some()
+        .then_some(command)
+}
+
+/// A skill file's content as Pi embeds it: line ends normalized, the BOM and
+/// the front matter off, trimmed (`stripFrontmatter(content).trim()`).
+fn skill_file_body(content: &str) -> String {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let body = normalized
+        .strip_prefix("---")
+        .and_then(|_| normalized[3..].find("\n---").map(|at| at + 3))
+        // Empty front matter is no front matter to Pi.
+        .filter(|&end| end > 4)
+        .map_or(normalized.as_str(), |end| &normalized[end + 4..]);
+    body.trim().to_string()
+}
+
 /// Sent text without the `Attached files:` block.
 pub fn typed(message: &str) -> &str {
     split_files(message).0
@@ -921,6 +970,83 @@ mod tests {
                 "{message:?}"
             );
         }
+    }
+
+    /// A skill file as Pi loads it: front matter, then the body.
+    const SKILL_FILE: &str = "---\nname: docs\ndescription: Docs.\n---\n\n# Docs\n\nLoaded body.\n";
+
+    /// Pi's expansion of `/skill:docs` from [`SKILL_FILE`] at `/s/docs/SKILL.md`.
+    const EXPANDED: &str = "<skill name=\"docs\" location=\"/s/docs/SKILL.md\">\nReferences are relative to /s/docs.\n\n# Docs\n\nLoaded body.\n</skill>";
+
+    fn command(message: &str, file: Option<&str>) -> Option<String> {
+        skill_command(message, |path| {
+            assert_eq!(path, Path::new("/s/docs/SKILL.md"));
+            file.map(str::to_string)
+        })
+    }
+
+    /// #1399: an expansion with no command to confirm it is recognized only
+    /// when it holds the skill file it names, as Pi embeds it; the command
+    /// is rebuilt from the name and the args after it.
+    #[test]
+    fn an_expansion_of_its_own_skill_file_has_its_command() {
+        assert_eq!(
+            command(EXPANDED, Some(SKILL_FILE)).as_deref(),
+            Some("/skill:docs")
+        );
+        for separator in ["\n\n", "\n"] {
+            assert_eq!(
+                command(&format!("{EXPANDED}{separator}look"), Some(SKILL_FILE)).as_deref(),
+                Some("/skill:docs look")
+            );
+        }
+        let files = format!("{EXPANDED}\n\nlook\n\nAttached files:\n- a.pdf");
+        let rebuilt = command(&files, Some(SKILL_FILE)).unwrap();
+        assert_eq!(rebuilt, "/skill:docs look\n\nAttached files:\n- a.pdf");
+        assert!(parse_skill_block(&files, &rebuilt).is_some());
+        // Pi normalizes line ends and the BOM, and trims the body.
+        let crlf = format!("\u{feff}{}  \n", SKILL_FILE.replace('\n', "\r\n"));
+        assert_eq!(
+            command(EXPANDED, Some(&crlf)).as_deref(),
+            Some("/skill:docs")
+        );
+        // No front matter: the whole file is the body.
+        let plain = EXPANDED.replace("# Docs\n\nLoaded body.", "Plain");
+        assert_eq!(
+            command(&plain, Some("\nPlain\n")).as_deref(),
+            Some("/skill:docs")
+        );
+    }
+
+    /// #1399: a lookalike stays ordinary text: its body is not the file, the
+    /// file is gone, or the message is more than one whole expansion.
+    #[test]
+    fn a_lookalike_expansion_has_no_command() {
+        assert_eq!(command(EXPANDED, None), None);
+        assert_eq!(
+            command(EXPANDED, Some("---\nname: docs\n---\nOther.\n")),
+            None
+        );
+        let typed = EXPANDED.replace("Loaded body.", "Typed body.");
+        assert_eq!(command(&typed, Some(SKILL_FILE)), None);
+        let elsewhere = EXPANDED.replace("relative to /s/docs", "relative to /t");
+        assert_eq!(command(&elsewhere, Some(SKILL_FILE)), None);
+        for message in [
+            format!("before\n{EXPANDED}"),
+            format!("{EXPANDED}look"),
+            format!("{EXPANDED}\n\n\nlook"),
+            format!("{EXPANDED}\n\n"),
+            format!("{EXPANDED}\n\nlook "),
+        ] {
+            assert_eq!(command(&message, Some(SKILL_FILE)), None, "{message:?}");
+        }
+        // Nothing that is not a skill block is read.
+        assert_eq!(
+            skill_command("use <skill name=\"a\" location=\"b\">\nx\n</skill>", |_| {
+                panic!("read")
+            }),
+            None
+        );
     }
 
     /// S2: without live confirmation a wrapper is ordinary text.
