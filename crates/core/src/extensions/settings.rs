@@ -7,7 +7,9 @@
 //! characters, at most 1024) and `number` (optional `min`, `max`, and `step`,
 //! which only paces the control: any number in range is accepted).
 
-use serde_json::{Map, Value};
+use std::cmp::Ordering;
+
+use serde_json::{Map, Number, Value};
 
 use super::localized::{self, Localized};
 use super::manifest::{DESCRIPTION_MAX, TITLE_MAX};
@@ -41,8 +43,9 @@ pub enum SettingKind {
         max_length: usize,
     },
     Number {
-        min: Option<f64>,
-        max: Option<f64>,
+        /// Kept as declared, so whole numbers past 2^53 compare exactly.
+        min: Option<Number>,
+        max: Option<Number>,
         step: Option<f64>,
     },
 }
@@ -71,12 +74,18 @@ impl SettingKind {
                 None => Err("must be a string".to_string()),
             },
             SettingKind::Number { min, max, .. } => {
-                let Some(n) = value.as_f64() else {
+                let Value::Number(n) = value else {
                     return Err("must be a number".to_string());
                 };
-                if let Some(min) = min.filter(|min| n < *min) {
+                if let Some(min) = min
+                    .as_ref()
+                    .filter(|min| compare(n, min) == Some(Ordering::Less))
+                {
                     Err(format!("must be at least {min}"))
-                } else if let Some(max) = max.filter(|max| n > *max) {
+                } else if let Some(max) = max
+                    .as_ref()
+                    .filter(|max| compare(n, max) == Some(Ordering::Greater))
+                {
                     Err(format!("must be at most {max}"))
                 } else {
                     Ok(value.clone())
@@ -88,8 +97,22 @@ impl SettingKind {
 
 fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Number(a), Value::Number(b)) => compare(a, b) == Some(Ordering::Equal),
         _ => a == b,
+    }
+}
+
+/// `a` against `b` by value: exactly when both are whole numbers (any
+/// `i64` or `u64`), as `f64` when either has a fraction (`20.0` is `20`).
+fn compare(a: &Number, b: &Number) -> Option<Ordering> {
+    let whole = |n: &Number| {
+        n.as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from))
+    };
+    match (whole(a), whole(b)) {
+        (Some(a), Some(b)) => Some(a.cmp(&b)),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
     }
 }
 
@@ -174,9 +197,9 @@ pub(super) fn parse_decl(
         Some(Some("number")) => {
             let min = number(obj, "min", path, errors);
             let max = number(obj, "max", path, errors);
-            let step = number(obj, "step", path, errors);
-            if let (Some(min), Some(max)) = (min, max)
-                && min > max
+            let step = number(obj, "step", path, errors).and_then(|s| s.as_f64());
+            if let (Some(min), Some(max)) = (&min, &max)
+                && compare(min, max) == Some(Ordering::Greater)
             {
                 errors.push(format!("{path}.max: must not be less than min"));
             }
@@ -225,13 +248,14 @@ fn number(
     key: &str,
     path: &str,
     errors: &mut Vec<String>,
-) -> Option<f64> {
-    let value = obj.get(key)?;
-    let n = value.as_f64();
-    if n.is_none() {
-        errors.push(format!("{path}.{key}: must be a number"));
+) -> Option<Number> {
+    match obj.get(key)? {
+        Value::Number(n) => Some(n.clone()),
+        _ => {
+            errors.push(format!("{path}.{key}: must be a number"));
+            None
+        }
     }
-    n
 }
 
 fn parse_choice(obj: &Map<String, Value>, path: &str, errors: &mut Vec<String>) -> SettingKind {
@@ -340,8 +364,8 @@ mod tests {
         assert_eq!(
             d[3].kind,
             SettingKind::Number {
-                min: Some(0.),
-                max: Some(10.),
+                min: Some(0.into()),
+                max: Some(10.into()),
                 step: Some(0.5)
             }
         );
@@ -469,6 +493,44 @@ mod tests {
         );
         // A choice stored as 30.0 comes back as the declared 30.
         assert_eq!(resolve(&d, &json!({ "every": 30.0 }))["every"], json!(30));
+    }
+
+    #[test]
+    fn whole_numbers_past_2_pow_53_compare_exactly() {
+        let big = |n: u64| json!(n);
+        let d = vec![
+            decl(json!({ "id": "n", "type": "number", "title": "N", "min": 1, "max": 9_007_199_254_740_992u64, "default": 1 })).unwrap(),
+            decl(json!({ "id": "m", "type": "number", "title": "M", "min": 9_007_199_254_740_993u64, "default": 9_007_199_254_740_993u64 })).unwrap(),
+            decl(json!({ "id": "c", "type": "choice", "title": "C", "choices": [9_007_199_254_740_992u64, 9_007_199_254_740_993u64], "default": 9_007_199_254_740_993u64 })).unwrap(),
+        ];
+        assert_eq!(
+            validate_set(&d, "n", &big(9_007_199_254_740_993)),
+            Err("n: must be at most 9007199254740992".to_string())
+        );
+        assert_eq!(
+            validate_set(&d, "n", &big(9_007_199_254_740_992)),
+            Ok(big(9_007_199_254_740_992))
+        );
+        assert_eq!(
+            validate_set(&d, "m", &big(9_007_199_254_740_992)),
+            Err("m: must be at least 9007199254740993".to_string())
+        );
+        // Two distinct choices, each matched as itself.
+        assert_eq!(d[2].default, big(9_007_199_254_740_993));
+        assert_eq!(
+            validate_set(&d, "c", &big(9_007_199_254_740_993)),
+            Ok(big(9_007_199_254_740_993))
+        );
+        assert_eq!(
+            decl(
+                json!({ "id": "n", "type": "number", "title": "N", "max": 9_007_199_254_740_992u64, "default": 9_007_199_254_740_993u64 })
+            ),
+            Err(vec![
+                "settings[0].default: must be at most 9007199254740992".to_string()
+            ])
+        );
+        // A fraction still compares by value: 30.0 is the choice 30.
+        assert_eq!(validate_set(&decls(), "every", &json!(30.0)), Ok(json!(30)));
     }
 
     #[test]

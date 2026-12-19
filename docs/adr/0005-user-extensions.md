@@ -85,13 +85,13 @@ The manifest:
 }
 ```
 
-Setting types: `toggle`, `choice` (`choices` and optional `labels`), `text` (`maxLength` ≤ 1,024) and `number` (`min`, `max`, `step`). A stored value that is missing or invalid falls back to its default, field by field. Every text shown to the person may be a string or a map from language to string that includes `"en"`. Unknown fields are ignored; wrong types are errors. Configuration explains a rejected package in the person's language and shows the exact problems as the author wrote them (field names and limits, in English), like a compiler message.
+Setting types: `toggle`, `choice` (`choices` and optional `labels`), `text` (`maxLength` ≤ 1,024) and `number` (`min`, `max`, `step`). A stored value that is missing or invalid falls back to its default, field by field. Every text the manifest declares for the person (names, descriptions, titles, labels) may be a string or a map from language to string that includes `"en"`. Notice text (`title`, `body`, action labels) is a plain string: the extension localizes what it builds at run time with `gentle.language`. Unknown fields are ignored; wrong types are errors. Configuration explains a rejected package in the person's language and shows the exact problems as the author wrote them (field names and limits, in English), like a compiler message.
 
 ## Phases
 
 | Phase | Delivers | Proven by |
 | --- | --- | --- |
-| 1 (this change) | Runtime, budgets and throttling, supervisor, notices, canvas overlay, commands in the palette, storage, declared settings with their page in Configuration, packages found in the extensions folder with content-bound consent | A runaway example disabled without affecting the window; the water reminder as an opt-in example (native Hydration stays and is scheduled independently) |
+| 1 (PRs 1–4 of this series) | Runtime, budgets and throttling, supervisor, notices, canvas overlay, commands in the palette, storage, declared settings with their page in Configuration, packages found in the extensions folder with content-bound consent | A runaway example disabled without affecting the window; the water reminder as an opt-in example (native Hydration stays and is scheduled independently) |
 | 2 | Package manager (preview, permission diff on update, safe archive extraction — rescued from #822, which is free of Wasmtime), managed UI tree on gpui-kit mounted as a real pane (serializable tree, host-owned text input, virtual rows) | A 1,000-row list and a text field that never wait for the extension |
 | 3 | `fs`, `net`, `secrets`, `process`, terminal surface; out-of-process option for `process` | Docker, a database explorer, a terminal tool |
 | 4 | WebView panel, only once the notice stacking, Escape and layout failures are fixed and Windows and Linux are measured | PDF preview, an interactive graph |

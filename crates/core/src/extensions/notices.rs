@@ -252,14 +252,16 @@ impl Lane {
     }
 
     /// Fill free slots from the waiting line. The next is the earliest
-    /// waiting notice of the extension holding the fewest visible ones, so
-    /// one extension's backlog doesn't keep another's notices waiting.
-    fn promote(&mut self) -> Vec<NoticeKey> {
+    /// waiting notice of the extension showing the fewest, here and in
+    /// `elsewhere` (the other placement's visible notices), so one
+    /// extension's backlog doesn't keep another's notices waiting.
+    fn promote(&mut self, elsewhere: &[Entry]) -> Vec<NoticeKey> {
         let mut shown = Vec::new();
         while self.visible.len() < self.slots {
             let held = |ext: &str| {
                 self.visible
                     .iter()
+                    .chain(elsewhere)
                     .filter(|e| e.key.extension == ext)
                     .count()
             };
@@ -304,7 +306,8 @@ impl NoticeQueue {
     pub fn post(&mut self, extension: &str, id: &str, notice: Notice) -> Vec<NoticeKey> {
         let key = NoticeKey::new(extension, id);
         let mut shown = Vec::new();
-        for lane in [&mut self.center, &mut self.corner] {
+        for placement in [Placement::Center, Placement::Corner] {
+            let lane = self.lane_mut(placement);
             let Some((entry, visible)) = lane.find_mut(&key) else {
                 continue;
             };
@@ -313,7 +316,7 @@ impl NoticeQueue {
                 return if visible { vec![key] } else { Vec::new() };
             }
             lane.take(&key);
-            shown = lane.promote();
+            shown = self.promote(placement);
             break;
         }
         self.next_seq += 1;
@@ -336,10 +339,10 @@ impl NoticeQueue {
     /// Close `extension`'s `id`; the next waiting notice takes a freed slot.
     pub fn close(&mut self, extension: &str, id: &str) -> Option<Closed> {
         let key = NoticeKey::new(extension, id);
-        for lane in [&mut self.center, &mut self.corner] {
-            if let Some((entry, was_visible)) = lane.take(&key) {
+        for placement in [Placement::Center, Placement::Corner] {
+            if let Some((entry, was_visible)) = self.lane_mut(placement).take(&key) {
                 let shown = if was_visible {
-                    lane.promote()
+                    self.promote(placement)
                 } else {
                     Vec::new()
                 };
@@ -357,10 +360,11 @@ impl NoticeQueue {
     /// notices of others that became visible.
     pub fn remove_extension(&mut self, extension: &str) -> Vec<NoticeKey> {
         let mut shown = Vec::new();
-        for lane in [&mut self.center, &mut self.corner] {
+        for placement in [Placement::Center, Placement::Corner] {
+            let lane = self.lane_mut(placement);
             lane.visible.retain(|e| e.key.extension != extension);
             lane.waiting.retain(|e| e.key.extension != extension);
-            shown.extend(lane.promote());
+            shown.extend(self.promote(placement));
         }
         shown
     }
@@ -388,6 +392,16 @@ impl NoticeQueue {
             Placement::Center => &mut self.center,
             Placement::Corner => &mut self.corner,
         }
+    }
+
+    /// Fill `placement`'s free slots, counting what each extension shows
+    /// in both placements.
+    fn promote(&mut self, placement: Placement) -> Vec<NoticeKey> {
+        let (lane, other) = match placement {
+            Placement::Center => (&mut self.center, &self.corner),
+            Placement::Corner => (&mut self.corner, &self.center),
+        };
+        lane.promote(&other.visible)
     }
 
     /// Past [`WAITING_PER_EXTENSION`], drop `extension`'s oldest waiting.
@@ -509,6 +523,20 @@ mod tests {
         assert_eq!(q.close("x", "a").unwrap().shown, vec![key("y", "e")]);
         assert_eq!(q.close("x", "b").unwrap().shown, vec![key("x", "d")]);
         assert_eq!(titles(q.corners()), ["c", "e", "d"]);
+    }
+
+    #[test]
+    fn a_freed_corner_counts_what_each_extension_shows_in_the_center_too() {
+        let mut q = NoticeQueue::default();
+        q.post("a", "m", center("am"));
+        q.post("b", "b1", corner("b1"));
+        q.post("c", "c1", corner("c1"));
+        q.post("c", "c2", corner("c2"));
+        q.post("b", "b2", corner("b2"));
+        q.post("a", "a1", corner("a1"));
+        // a and b each show one notice; b's waited first.
+        assert_eq!(q.close("c", "c1").unwrap().shown, vec![key("b", "b2")]);
+        assert_eq!(titles(q.corners()), ["b1", "c2", "b2"]);
     }
 
     #[test]
