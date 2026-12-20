@@ -344,6 +344,9 @@ impl LeaderMonitor {
 /// (`give_keyboard_to`) is dropped when it comes back.
 struct EditMonitor {
     monitor: objc2::rc::Retained<objc2::runtime::AnyObject>,
+    /// A click in the window outside the page: the keyboard moves on
+    /// natively (to another card's page) without `give_keyboard_to`.
+    clicks: objc2::rc::Retained<objc2::runtime::AnyObject>,
     relay: objc2::rc::Retained<EditRelay>,
     view: objc2::rc::Retained<wry::WryWebView>,
 }
@@ -359,6 +362,7 @@ impl EditMonitor {
         let pending: Kept = Default::default();
         let relay = EditRelay::new(mtm, pending.clone(), host);
         let (page, link) = (view.clone(), relay.clone());
+        let (clicked, kept) = (view.clone(), pending.clone());
         let taken = std::cell::Cell::new(KEYBOARD_TAKEN.get());
         let block = block2::RcBlock::new(move |ptr: NonNull<NSEvent>| {
             // SAFETY: AppKit lends the event for this synchronous callback.
@@ -426,8 +430,43 @@ impl EditMonitor {
         let monitor = unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
         }?;
+        let click = block2::RcBlock::new(move |ptr: NonNull<NSEvent>| {
+            // SAFETY: AppKit lends the event for this synchronous callback.
+            let event = unsafe { ptr.as_ref() };
+            let outside = clicked.window().is_some_and(|window| {
+                event
+                    .window(mtm)
+                    .as_deref()
+                    .is_some_and(|w| std::ptr::eq(w, &*window))
+                    && {
+                        let at = clicked.convertPoint_fromView(event.locationInWindow(), None);
+                        let bounds = clicked.bounds();
+                        !(at.x >= bounds.origin.x
+                            && at.y >= bounds.origin.y
+                            && at.x < bounds.origin.x + bounds.size.width
+                            && at.y < bounds.origin.y + bounds.size.height)
+                    }
+            });
+            if outside {
+                kept.borrow_mut().lose_keyboard();
+            }
+            ptr.as_ptr()
+        });
+        let clicks = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::LeftMouseDown
+                    | NSEventMask::RightMouseDown
+                    | NSEventMask::OtherMouseDown,
+                &click,
+            )
+        };
+        let Some(clicks) = clicks else {
+            unsafe { NSEvent::removeMonitor(&monitor) };
+            return None;
+        };
         Some(Self {
             monitor,
+            clicks,
             relay,
             view: page,
         })
@@ -542,6 +581,7 @@ impl EditRelay {
 impl Drop for EditMonitor {
     fn drop(&mut self) {
         unsafe { objc2_app_kit::NSEvent::removeMonitor(&self.monitor) };
+        unsafe { objc2_app_kit::NSEvent::removeMonitor(&self.clicks) };
         self.relay.leave(&self.view);
     }
 }
