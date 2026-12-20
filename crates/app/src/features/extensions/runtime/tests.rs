@@ -578,8 +578,8 @@ fn a_frame_with_numbers_that_are_not_finite_is_rejected() {
 #[test]
 fn events_past_the_queue_are_dropped_and_state_keeps_its_latest() {
     let dir = Scratch::new("inputs");
-    // Load fills the output queue: the thread waits for room, reading
-    // nothing, until the test takes outputs.
+    // Load fills the output queue, then a timer's line waits for room: the
+    // thread is held, reading nothing, until the test takes outputs.
     let manifest = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0",
         "settings": [{ "id": "n", "type": "number", "title": "N", "default": 0 }] }"#;
     let code = "
@@ -587,9 +587,10 @@ fn events_past_the_queue_are_dropped_and_state_keeps_its_latest() {
         gentle.on('command', () => { commands++; });
         gentle.on('settings', e => gentle.log('settings ' + JSON.stringify(e.values)));
         gentle.after(300, () => gentle.log('commands ' + commands));
-        for (let i = 0; i < 256; i++) gentle.log('fill ' + i);";
+        for (let i = 0; i < 256; i++) gentle.log('fill ' + i);
+        gentle.after(10, () => gentle.log('held'));";
     let mut run = start_full(manifest, code, dir.path(), Map::new(), Instant::now());
-    run.held_after("fill 255");
+    run.held_after("held");
     for i in 0..100 {
         run.ext.send(Input::Command {
             id: format!("c{i}"),
