@@ -1,34 +1,41 @@
 // Gentle Shell: find in a browser card's page. The app runs this before each
-// call (it does nothing when already loaded). `find(query, rgb)` marks every
-// case-insensitive literal occurrence of `query` in the page's text, goes to
-// the first one and returns how many there are; `go(index)` makes another one
-// current; `clear()` removes every mark and joins the text back together.
+// call (it does nothing when already loaded). `find(query, rgb)` highlights
+// every case-insensitive literal occurrence of `query` in the page's text,
+// goes to the first one and returns how many there are; `go(index)` makes
+// another one current; `clear()` removes every highlight. The highlights are
+// ranges painted with the CSS Custom Highlight API: the page's nodes are never
+// touched, so a page that keeps a reference to one of its text nodes still
+// updates what it shows.
 (() => {
 	if (window.__gentleFind) return;
 
-	const ATTR = "data-gentle-find";
+	const ALL = "gentle-find";
+	const CURRENT = "gentle-find-current";
 	const SKIP = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "TEXTAREA", "SELECT", "OPTION", "SVG", "MARK"]);
-	let marks = [];
+	// Without the Highlight API (WebKit before Safari 17.2) matches are still
+	// counted and scrolled to, just not painted.
+	const paints = typeof Highlight === "function" && !!(window.CSS && CSS.highlights);
+	const sheet = paints ? new CSSStyleSheet() : null;
+	let ranges = [];
 	let current = -1;
-	let rgb = "0,0,0";
 
-	function paint(mark, current) {
-		mark.style.setProperty("background-color", `rgba(${rgb},${current ? 0.85 : 0.3})`, "important");
-		mark.style.setProperty("color", "inherit", "important");
-		mark.style.setProperty("border-radius", "2px", "important");
-		mark.style.setProperty("outline", current ? `1px solid rgb(${rgb})` : "none", "important");
+	function paint(rgb) {
+		if (!paints) return;
+		sheet.replaceSync(
+			`::highlight(${ALL}) { background-color: rgba(${rgb},0.3); }\n` +
+				`::highlight(${CURRENT}) { background-color: rgba(${rgb},0.85); }`,
+		);
+		if (!document.adoptedStyleSheets.includes(sheet)) {
+			document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+		}
 	}
 
 	function clear() {
-		const parents = new Set();
-		for (const mark of document.querySelectorAll(`mark[${ATTR}]`)) {
-			const parent = mark.parentNode;
-			if (!parent) continue;
-			parent.replaceChild(document.createTextNode(mark.textContent), mark);
-			parents.add(parent);
+		if (paints) {
+			CSS.highlights.delete(ALL);
+			CSS.highlights.delete(CURRENT);
 		}
-		for (const parent of parents) parent.normalize();
-		marks = [];
+		ranges = [];
 		current = -1;
 		return 0;
 	}
@@ -46,50 +53,57 @@
 
 	function find(query, color) {
 		clear();
-		rgb = color;
 		if (!query || !document.body) return 0;
 		// Literal text, ignoring case, as the app's other views find it.
 		const pattern = new RegExp(query.replace(/[\\^$.*+?()[\]{}|\/]/g, "\\$&"), "giu");
 		const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-		const nodes = [];
 		for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-			if (node.nodeValue && searchable(node)) nodes.push(node);
-		}
-		for (const node of nodes) {
+			if (!node.nodeValue || !searchable(node)) continue;
 			const text = node.nodeValue;
-			const found = [];
 			pattern.lastIndex = 0;
 			for (let m = pattern.exec(text); m; m = pattern.exec(text)) {
-				found.push([m.index, m.index + m[0].length]);
+				const range = document.createRange();
+				range.setStart(node, m.index);
+				range.setEnd(node, m.index + m[0].length);
+				ranges.push(range);
 			}
-			if (!found.length) continue;
-			const fragment = document.createDocumentFragment();
-			let at = 0;
-			for (const [start, end] of found) {
-				if (start > at) fragment.appendChild(document.createTextNode(text.slice(at, start)));
-				const mark = document.createElement("mark");
-				mark.setAttribute(ATTR, "");
-				mark.textContent = text.slice(start, end);
-				paint(mark, false);
-				fragment.appendChild(mark);
-				marks.push(mark);
-				at = end;
-			}
-			if (at < text.length) fragment.appendChild(document.createTextNode(text.slice(at)));
-			node.parentNode.replaceChild(fragment, node);
+		}
+		if (paints && ranges.length) {
+			paint(color);
+			CSS.highlights.set(ALL, new Highlight(...ranges));
+			CSS.highlights.set(CURRENT, new Highlight());
 		}
 		go(0);
-		return marks.length;
+		return ranges.length;
+	}
+
+	// Center `range` in the page: its element first (which also scrolls any
+	// container it is in), then the page itself when the match is still out
+	// of sight (a long paragraph).
+	function reveal(range) {
+		range.startContainer.parentElement?.scrollIntoView({ block: "center", inline: "nearest" });
+		const box = range.getBoundingClientRect();
+		if (box.top < 0 || box.bottom > window.innerHeight) {
+			window.scrollBy(0, box.top + box.height / 2 - window.innerHeight / 2);
+		}
 	}
 
 	function go(index) {
-		if (current >= 0 && marks[current]) paint(marks[current], false);
-		current = index >= 0 && index < marks.length ? index : -1;
-		const mark = marks[current];
-		// No such mark in the page now (it navigated or redrew): -1.
-		if (!mark || !mark.isConnected) return -1;
-		paint(mark, true);
-		mark.scrollIntoView({ block: "center", inline: "nearest" });
+		const all = paints ? CSS.highlights.get(ALL) : null;
+		const strong = paints ? CSS.highlights.get(CURRENT) : null;
+		if (current >= 0 && ranges[current] && all && strong) {
+			strong.delete(ranges[current]);
+			all.add(ranges[current]);
+		}
+		current = index >= 0 && index < ranges.length ? index : -1;
+		const range = ranges[current];
+		// No such match in the page now (it navigated or redrew): -1.
+		if (!range || range.collapsed || !range.startContainer.isConnected) return -1;
+		if (all && strong) {
+			all.delete(range);
+			strong.add(range);
+		}
+		reveal(range);
 		return current;
 	}
 
