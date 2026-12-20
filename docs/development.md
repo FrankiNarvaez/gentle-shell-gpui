@@ -23,6 +23,14 @@ sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 ```
 
+The same libraries on Arch and Arch-based distributions:
+
+```bash
+sudo pacman -S --needed libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader \
+  libx11 libxcb fontconfig freetype2 webkit2gtk-4.1 gtk3 \
+  gstreamer gst-plugins-base
+```
+
 ## Workspace
 
 Root `Cargo.toml`: `resolver = "2"`, members `crates/core`, `crates/pi-rpc`, `crates/app`. Version, edition and license live in `[workspace.package]` and the crates inherit them (`version.workspace = true`). Shared dependencies (`anyhow`, `async-channel`, `regex`, `serde`, `serde_json`) are declared in `[workspace.dependencies]`.
