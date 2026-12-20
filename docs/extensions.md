@@ -206,11 +206,11 @@ gentle.notify({
   body: 'Two hours since the last glass.', // optional, cut at 1,000
   actions: [{ id: 'done', label: 'Done' }, { id: 'later', label: 'Later' }], // up to 3, labels cut at 40
   placement: 'center',                // "corner" (default) or "center"
-  timeoutMs: 60000,                   // optional: closes by itself this long after it shows
+  timeoutMs: 60000,                   // optional: closes by itself this long after it shows (at most 2³¹−1 ms)
 });
 ```
 
-Too-long text is cut with `…`. A missing or bad id or title, more than three actions, two actions with one id, an unknown `placement`, a `timeoutMs` that isn't a positive whole number or a wrong type rejects the notice, with every problem in one message.
+Too-long text is cut with `…`. A missing or bad id or title, more than three actions, two actions with one id, an unknown `placement`, a `timeoutMs` that isn't a positive whole number or a wrong type rejects the notice, with every problem in one message. A longer `timeoutMs` becomes 2³¹−1 ms (about 24.8 days), as a timer's delay does.
 
 The app keeps notices calm, whatever extensions send:
 

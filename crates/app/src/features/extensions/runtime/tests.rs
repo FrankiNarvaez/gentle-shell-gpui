@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gentle_core::extensions::budget::{DRAW, HANDLER};
+use gentle_core::extensions::budget::{DRAW, HANDLER, SHARE_WINDOW};
 use gentle_core::extensions::{Budget, DisableReason, Fatal, LogRing, Manifest, Placement};
 use serde_json::{Map, Value, json};
 
@@ -578,7 +578,8 @@ fn a_frame_with_numbers_that_are_not_finite_is_rejected() {
 #[test]
 fn events_past_the_queue_are_dropped_and_state_keeps_its_latest() {
     let dir = Scratch::new("inputs");
-    // Busy loading for 200 ms: nothing is read meanwhile.
+    // Load fills the output queue: the thread waits for room, reading
+    // nothing, until the test takes outputs.
     let manifest = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0",
         "settings": [{ "id": "n", "type": "number", "title": "N", "default": 0 }] }"#;
     let code = "
@@ -586,8 +587,9 @@ fn events_past_the_queue_are_dropped_and_state_keeps_its_latest() {
         gentle.on('command', () => { commands++; });
         gentle.on('settings', e => gentle.log('settings ' + JSON.stringify(e.values)));
         gentle.after(300, () => gentle.log('commands ' + commands));
-        const s = gentle.uptime(); while (gentle.uptime() - s < 200) {}";
+        for (let i = 0; i < 256; i++) gentle.log('fill ' + i);";
     let mut run = start_full(manifest, code, dir.path(), Map::new(), Instant::now());
+    run.held_after("fill 255");
     for i in 0..100 {
         run.ext.send(Input::Command {
             id: format!("c{i}"),
@@ -740,9 +742,8 @@ fn nothing_runs_after_a_settings_call_disables_the_extension() {
     );
 }
 
-#[test]
-fn a_repeating_timer_already_waiting_is_not_queued_again() {
-    let dir = Scratch::new("coalesce");
+/// A worker run by the test itself, one turn at a time, with `code` loaded.
+fn with_worker(code: &str, dir: &Path, test: impl FnOnce(&mut Worker, &Shared)) {
     let shared = Arc::new(Shared {
         stop: Arc::new(AtomicBool::new(false)),
         frame: std::sync::Mutex::new(None),
@@ -760,34 +761,60 @@ fn a_repeating_timer_already_waiting_is_not_queued_again() {
     let (_events, events) = async_channel::bounded(INPUT_QUEUE);
     let start = Start {
         manifest: Manifest::parse(PROBE).unwrap(),
-        code: "const ids = [1, 2, 3].map(k => gentle.every(10, () => gentle.log('t' + k)));
-               gentle.log('ids ' + ids.join(' '));"
-            .to_string(),
-        state_dir: dir.path().to_path_buf(),
+        code: code.to_string(),
+        state_dir: dir.to_path_buf(),
         settings: Map::new(),
         language: "en".to_string(),
         app_start: Instant::now(),
         wake,
     };
-    let mut worker = Worker::new(start, &outbox, events).unwrap();
-    let ids: Vec<u64> = lock(&shared.logs)
-        .lines()
-        .find_map(|l| l.strip_prefix("ids "))
-        .unwrap()
-        .split(' ')
-        .map(|id| id.parse().unwrap())
-        .collect();
-    // A turn the CPU share cut short left the second and third waiting.
-    worker.due.extend([ids[1], ids[2]]);
-    std::thread::sleep(20 * MS);
-    let now = worker.now();
-    worker.step(now);
-    let ran: Vec<String> = lock(&shared.logs)
-        .lines()
-        .filter(|l| l.starts_with('t'))
-        .map(str::to_string)
-        .collect();
-    assert_eq!(ran, ["t2", "t3", "t1"]);
+    test(&mut Worker::new(start, &outbox, events).unwrap(), &shared);
+}
+
+#[test]
+fn a_repeating_timer_already_waiting_is_not_queued_again() {
+    let dir = Scratch::new("coalesce");
+    let code = "const ids = [1, 2, 3].map(k => gentle.every(10, () => gentle.log('t' + k)));
+                gentle.log('ids ' + ids.join(' '));";
+    with_worker(code, dir.path(), |worker, shared| {
+        let ids: Vec<u64> = lock(&shared.logs)
+            .lines()
+            .find_map(|l| l.strip_prefix("ids "))
+            .unwrap()
+            .split(' ')
+            .map(|id| id.parse().unwrap())
+            .collect();
+        // A turn the CPU share cut short left the second and third waiting.
+        worker.due.extend([ids[1], ids[2]]);
+        std::thread::sleep(20 * MS);
+        let now = worker.now();
+        worker.step(now);
+        let ran: Vec<String> = lock(&shared.logs)
+            .lines()
+            .filter(|l| l.starts_with('t'))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(ran, ["t2", "t3", "t1"]);
+    });
+}
+
+/// An overlay that ends while the extension is throttled is dropped without
+/// running its JS, so its past end doesn't wake the thread again and again.
+#[test]
+fn an_overlay_that_ends_while_throttled_is_not_a_wake() {
+    let dir = Scratch::new("overlay-throttled");
+    with_worker("", dir.path(), |worker, _| {
+        let now = worker.now();
+        worker.overlay = Some(Overlay {
+            started: Duration::ZERO,
+            ends: now,
+        });
+        worker.share.record(now, 10 * SHARE_WINDOW);
+        assert!(worker.share.throttled(worker.now()));
+        let wake = worker.next_wake(true);
+        assert!(worker.overlay.is_none());
+        assert!(wake.is_none_or(|at| at > worker.now()), "{wake:?}");
+    });
 }
 
 /// A save that fails keeps the changes and is tried again, waiting longer

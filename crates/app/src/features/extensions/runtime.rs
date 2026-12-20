@@ -554,12 +554,18 @@ impl<'a> Worker<'a> {
             self.call(Call::Timer, |engine| engine.fire(id));
         }
         let now = self.now();
+        self.expire_overlay(now);
+        if self.may_call() && self.frame_due(now) {
+            self.draw(now);
+        }
+    }
+
+    /// Drops an overlay that has ended. Runs no JS, so it isn't held back
+    /// while throttled.
+    fn expire_overlay(&mut self, now: Duration) {
         if self.overlay.as_ref().is_some_and(|o| now >= o.ends) {
             self.overlay = None;
             self.still = None;
-        }
-        if self.may_call() && self.frame_due(now) {
-            self.draw(now);
         }
     }
 
@@ -657,8 +663,11 @@ impl<'a> Worker<'a> {
 
     /// When the loop has something to do next: JS work (held back while
     /// throttled), a canvas the UI sent, the overlay's end, a storage save.
-    fn next_wake(&self, throttled: bool) -> Option<Duration> {
+    /// An overlay that already ended is dropped first, so its end is never
+    /// a wake in the past (a throttled turn skips [`Self::step`]).
+    fn next_wake(&mut self, throttled: bool) -> Option<Duration> {
         let now = self.now();
+        self.expire_overlay(now);
         let pending =
             !self.due.is_empty() || !self.events.is_empty() || self.engine.jobs_pending() || {
                 let latest = lock(&self.outbox.shared.latest);
