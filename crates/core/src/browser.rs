@@ -739,8 +739,8 @@ impl<E> PendingEdits<E> {
         match chord {
             // Pressed before a chord still kept, it is one WebKit hands back
             // that is no longer kept (let go past the cap): never the page's
-            // again.
-            Some(_) if ready && self.kept.back().is_some_and(|newest| at <= newest.at) => {
+            // again, nor the app's, keyboard or not.
+            Some(_) if self.kept.back().is_some_and(|newest| at <= newest.at) => {
                 PageEditStep::Discard
             }
             Some(edit) if ready => {
@@ -1002,6 +1002,28 @@ mod tests {
         assert_eq!(
             press(&mut pending, 1, None, true),
             PageEditStep::Perform(PageEdit::Undo)
+        );
+    }
+
+    /// A chord let go past the cap that comes back once the page lost the
+    /// keyboard (an overlay took it) is dropped too: it must not reach the
+    /// app. A fresh shortcut for the app still passes.
+    #[test]
+    fn the_oldest_chord_past_the_cap_is_dropped_without_the_keyboard() {
+        let mut pending = PendingEdits::default();
+        for event in 0..=PENDING_EDITS as u32 {
+            press(&mut pending, event, Some(PageEdit::Paste), true);
+        }
+        assert_eq!(
+            press(&mut pending, 0, Some(PageEdit::Paste), false),
+            PageEditStep::Discard,
+            "pressed before chords still kept"
+        );
+        let fresh = PENDING_EDITS as u32 + 1;
+        assert_eq!(
+            press(&mut pending, fresh, Some(PageEdit::Paste), false),
+            PageEditStep::Pass,
+            "a new shortcut for the app"
         );
     }
 
