@@ -113,8 +113,14 @@ impl Notice {
         };
         let timeout = match obj.get("timeoutMs") {
             None => None,
-            Some(v) => match v.as_u64().filter(|ms| *ms > 0) {
-                Some(ms) => Some(Duration::from_millis(ms).min(TIMER_MAX)),
+            // Checked as a float, so a number past `u64` is clamped too.
+            Some(v) => match v
+                .as_f64()
+                .filter(|ms| *ms > 0. && ms.is_finite() && ms.fract() == 0.)
+            {
+                Some(ms) => Some(Duration::from_millis(
+                    ms.min(TIMER_MAX.as_millis() as f64) as u64
+                )),
                 None => {
                     errors.push("timeoutMs: must be a positive whole number".to_string());
                     None
@@ -667,5 +673,25 @@ mod tests {
             ]
             .join("; "))
         );
+    }
+
+    /// Any positive whole number of milliseconds, however large or however
+    /// JSON wrote it, waits at most the longest timer; anything else rejects.
+    #[test]
+    fn notice_timeouts_clamp_large_whole_numbers() {
+        let timeout = |ms: Value| {
+            Notice::from_json(&json!({ "id": "a", "title": "T", "timeoutMs": ms }))
+                .map(|(_, n)| n.timeout)
+        };
+        for ms in [json!(1e19), json!(1e20), json!(u64::MAX), json!(1e300)] {
+            assert_eq!(timeout(ms), Ok(Some(TIMER_MAX)));
+        }
+        assert_eq!(timeout(json!(5000.0)), Ok(Some(Duration::from_secs(5))));
+        for ms in [json!(0), json!(-1), json!(1.5), json!("5")] {
+            assert_eq!(
+                timeout(ms),
+                Err("timeoutMs: must be a positive whole number".to_string())
+            );
+        }
     }
 }
