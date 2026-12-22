@@ -115,11 +115,14 @@ impl Workspace {
 
     /// The card already showing `url` ([`same_page`]), whoever opened it:
     /// what agents and notices open never gets a second card. An address
-    /// the user types loads in its own card, even if another shows it (#1401).
+    /// the user types loads in its own card, even if another shows it (#1401);
+    /// that copy is the match only when no other card shows the page, so the
+    /// card that had it (an agent's, the design card) keeps it.
     fn stage_for(&self, url: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
         self.stages
             .iter()
-            .find(|stage| same_page(stage.panel.read(cx).url(), url))
+            .filter(|stage| same_page(stage.panel.read(cx).url(), url))
+            .min_by_key(|stage| stage.panel.read(cx).is_typed())
             .map(|stage| (stage.id, stage.panel.clone()))
     }
 
@@ -1950,6 +1953,142 @@ mod tests {
                 w.stages[2].panel.read(cx).url(),
                 CANVAS.trim_end_matches('/')
             );
+        });
+    }
+
+    /// The user types `url` over the address of the card on screen.
+    fn type_address(cx: &mut gpui_kit::VisualTestContext, url: &str) {
+        click(cx, "browser-address");
+        cx.simulate_input(url);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+    }
+
+    /// A card the user typed a page into is still the one `gentle-open` of
+    /// that page reuses while no other card shows it.
+    #[gpui::test]
+    fn gentle_open_reuses_the_only_card_typed_to_its_page(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        open_blank(&mut cx);
+        cx.simulate_input(CANVAS);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web(CANVAS.into(), Some(1), false, window, cx)
+        });
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 1);
+            assert_eq!(w.stages[0].panel.read(cx).url(), CANVAS);
+        });
+    }
+
+    /// An older card the user types to the URL of an agent's later card
+    /// doesn't take that card's place: `gentle-browser open <url>` keeps
+    /// driving the agent's card, in its Agent profile, and leaves the
+    /// user's copy (and its Shared sign-ins) alone.
+    #[gpui::test]
+    fn a_url_only_agent_open_keeps_its_card_over_a_typed_copy(cx: &mut TestAppContext) {
+        use gentle_core::browser::Profile;
+        let (ws, mut cx) = workspace_window(cx);
+        let open = |op, ws: &Entity<Workspace>, cx: &mut gpui_kit::VisualTestContext| {
+            ws.update_in(cx, |w, window, cx| {
+                let (reply, _answer) = std::sync::mpsc::channel();
+                w.browser_request(op, reply, window, cx);
+            })
+        };
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web("https://example.com/docs".into(), None, true, window, cx)
+        });
+        let hidden = serde_json::json!({"op": "open", "url": CANVAS, "show": false});
+        open(hidden, &ws, &mut cx);
+        type_address(&mut cx, CANVAS);
+        open(
+            serde_json::json!({"op": "open", "url": CANVAS}),
+            &ws,
+            &mut cx,
+        );
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 2);
+            let (user, agent) = (w.stages[0].panel.read(cx), w.stages[1].panel.read(cx));
+            assert_eq!(user.url(), CANVAS);
+            assert!(!user.is_driven());
+            assert_eq!(user.profile(cx), Profile::Shared);
+            assert!(agent.is_driven());
+            assert_eq!(agent.profile(cx), Profile::Agent);
+        });
+    }
+
+    /// `gentle-open` of the design canvas's URL leaves the design card
+    /// undisturbed, even when an older card was typed to that URL: neither
+    /// page reloads.
+    #[gpui::test]
+    fn gentle_open_of_the_canvas_reloads_no_typed_copy(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web("https://example.com/docs".into(), None, true, window, cx);
+            let canvas = CanvasNotice::Open {
+                url: CANVAS.into(),
+                refreshed: false,
+            };
+            w.show_design_canvas(canvas, 1, window, cx);
+        });
+        type_address(&mut cx, CANVAS);
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _watch: Vec<_> = ws.update(&mut cx, |w, cx| {
+            let surfaces: Vec<_> = w
+                .stages
+                .iter()
+                .map(|stage| stage.panel.read(cx).surface().clone())
+                .collect();
+            surfaces
+                .iter()
+                .map(|surface| {
+                    let loads = loads.clone();
+                    cx.observe(surface, move |_, _, _| loads.set(loads.get() + 1))
+                })
+                .collect()
+        });
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web(CANVAS.into(), Some(1), false, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(loads.get(), 0);
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 2);
+            assert!(!w.stages[0].panel.read(cx).is_design());
+            assert!(w.stages[1].panel.read(cx).is_design());
+        });
+    }
+
+    /// With no design card yet, the canvas adopts the card the agent already
+    /// opened on its URL, not an older card the user typed to it: a refresh
+    /// and a stop then act on that card.
+    #[gpui::test]
+    fn the_canvas_adopts_the_agents_card_over_a_typed_copy(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web("https://example.com/docs".into(), None, true, window, cx);
+            w.open_web(CANVAS.into(), Some(1), false, window, cx);
+        });
+        type_address(&mut cx, CANVAS);
+        ws.update_in(&mut cx, |w, window, cx| {
+            let canvas = CanvasNotice::Open {
+                url: CANVAS.into(),
+                refreshed: false,
+            };
+            w.show_design_canvas(canvas, 1, window, cx);
+        });
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 2);
+            assert!(!w.stages[0].panel.read(cx).is_design());
+            assert!(w.stages[1].panel.read(cx).is_design());
+        });
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.show_design_canvas(CanvasNotice::Stopped, 1, window, cx)
+        });
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 1);
+            assert_eq!(w.stages[0].panel.read(cx).url(), CANVAS);
         });
     }
 

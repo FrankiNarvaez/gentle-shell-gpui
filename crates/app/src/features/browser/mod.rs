@@ -603,6 +603,10 @@ pub struct BrowserPanel {
     /// An agent drives it: the header says so, and the page keeps running
     /// out of sight until the user takes it back.
     driven: bool,
+    /// The page is an address the user typed in this card's own field, maybe
+    /// a copy of another card's: what agents and notices open on that URL
+    /// goes to the other card.
+    typed: bool,
     /// The workspace's folder, offered as the Repository profile.
     repository: Option<String>,
     /// The profile chooser over the page, while it is open.
@@ -721,6 +725,7 @@ impl BrowserPanel {
             label,
             name: None,
             driven: false,
+            typed: false,
             repository: None,
             choosing: None,
             address_field: None,
@@ -762,7 +767,7 @@ impl BrowserPanel {
                 return;
             }
             if let Some(url) = address_url(&input.read(cx).value()) {
-                this.navigate(url, None, cx);
+                this.navigate_typed(url, cx);
             } else if let Some(field) = &mut this.address_field {
                 field.invalid = true;
                 cx.notify();
@@ -991,7 +996,7 @@ impl BrowserPanel {
                         if url == this.url {
                             this.reload(cx);
                         } else {
-                            this.navigate(url, None, cx);
+                            this.navigate_typed(url, cx);
                         }
                     }
                     None => {
@@ -1063,8 +1068,22 @@ impl BrowserPanel {
             .update(cx, |surface, cx| surface.navigate(url.clone(), cx));
         self.url = url;
         self.label = label;
+        self.typed = false;
         self.address_field = None;
         cx.notify();
+    }
+
+    /// Show an address the user typed in this card's field (see
+    /// [`Self::is_typed`]).
+    fn navigate_typed(&mut self, url: String, cx: &mut Context<Self>) {
+        self.navigate(url.clone(), None, cx);
+        self.typed = self.url == url;
+    }
+
+    /// Whether the page is an address the user typed here rather than one
+    /// an agent, a notice or the workspace opened.
+    pub fn is_typed(&self) -> bool {
+        self.typed
     }
 
     /// A screen opened or closed over the window.
