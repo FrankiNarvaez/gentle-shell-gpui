@@ -575,22 +575,47 @@ fn a_frame_with_numbers_that_are_not_finite_is_rejected() {
     assert!(run.ext.frame().is_none());
 }
 
+/// Until `done` holds. Only waits for the thread to get somewhere, so it
+/// never touches a lock a test may be holding.
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < 2000 * MS, "{what}: timed out");
+        std::thread::sleep(MS);
+    }
+}
+
 #[test]
 fn events_past_the_queue_are_dropped_and_state_keeps_its_latest() {
     let dir = Scratch::new("inputs");
-    // Load fills the output queue, then a timer's line waits for room: the
-    // thread is held, reading nothing, until the test takes outputs.
-    let manifest = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0",
-        "settings": [{ "id": "n", "type": "number", "title": "N", "default": 0 }] }"#;
+    // The first frame plants the timer that counts the commands, so it runs
+    // after every command that was queued before the thread was let go.
     let code = "
-        let commands = 0;
+        let commands = 0, drew = false;
         gentle.on('command', () => { commands++; });
         gentle.on('settings', e => gentle.log('settings ' + JSON.stringify(e.values)));
-        gentle.after(300, () => gentle.log('commands ' + commands));
-        for (let i = 0; i < 256; i++) gentle.log('fill ' + i);
-        gentle.after(10, () => gentle.log('held'));";
-    let mut run = start_full(manifest, code, dir.path(), Map::new(), Instant::now());
-    run.held_after("held");
+        gentle.canvas.draw(g => {
+            if (!drew) {
+                drew = true;
+                gentle.after(10, () => gentle.log('commands ' + commands));
+                gentle.log('drew');
+            }
+            g.rect(0, 0, 10, 10, '#fff');
+        });
+        gentle.overlay.play(60000);";
+    let mut run = start_full(DECLARES_N, code, dir.path(), Map::new(), Instant::now());
+    // The thread stores each frame it draws under this lock: held by the
+    // test, it holds the thread right after its first frame, reading no
+    // events and no settings, until both bursts are in.
+    let gate = lock(&run.ext.shared.frame);
+    run.ext.send(Input::Canvas {
+        width: 100.,
+        height: 80.,
+        moving: false,
+    });
+    wait_for("the first frame", || {
+        run.ext.logs().iter().any(|l| l == "drew")
+    });
     for i in 0..100 {
         run.ext.send(Input::Command {
             id: format!("c{i}"),
@@ -601,6 +626,7 @@ fn events_past_the_queue_are_dropped_and_state_keeps_its_latest() {
             [("n".to_string(), json!(n))].into_iter().collect(),
         ));
     }
+    drop(gate);
     let dropped = run
         .ext
         .logs()
@@ -890,34 +916,24 @@ fn an_uncaught_null_is_out_of_memory() {
     );
 }
 
-/// Fills the output queue at load, so the next call's outputs wait for room:
-/// the thread is held right after that call until the test takes outputs.
-const HELD_AFTER_NEXT_CALL: &str = "
+/// Every handler logs, so the thread takes the log's lock at the end of
+/// each call: a test holding that lock holds the thread right there.
+const LOGS_EACH_CALL: &str = "
     gentle.on('command', e => gentle.log(e.id + ' n=' + gentle.settings.n));
     gentle.on('settings', e => gentle.log('settings n=' + e.values.n));
-    for (let i = 0; i < 256; i++) gentle.log('fill ' + i);";
+    gentle.log('loaded');";
 
 const DECLARES_N: &str = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0",
     "settings": [{ "id": "n", "type": "number", "title": "N", "default": 0 }] }"#;
 
 impl Running {
-    /// Until the call that logged `line` has ended and the thread waits for
-    /// room for its outputs, taking nothing.
-    fn held_after(&self, line: &str) {
-        let started = Instant::now();
-        while !self.ext.logs().iter().any(|l| l == line) || self.ext.outputs.len() < OUTPUT_QUEUE {
-            assert!(started.elapsed() < 2000 * MS, "{:?}", self.ext.logs());
-            std::thread::sleep(2 * MS);
-        }
-    }
-
-    /// The `settings` and `b` lines of the log, once `b` ran.
-    fn settings_then_b(&mut self) -> Vec<String> {
+    /// The command and settings lines of the log, once `b` ran.
+    fn handled(&mut self) -> Vec<String> {
         self.logged("b n=", 2000 * MS);
         self.ext
             .logs()
             .into_iter()
-            .filter(|l| l.starts_with("settings") || l.starts_with("b "))
+            .filter(|l| l.contains(" n="))
             .collect()
     }
 
@@ -935,17 +951,20 @@ fn settings_that_arrive_during_an_event_apply_before_the_next_one() {
     let dir = Scratch::new("settings-between");
     let mut run = start_full(
         DECLARES_N,
-        HELD_AFTER_NEXT_CALL,
+        LOGS_EACH_CALL,
         dir.path(),
         Map::new(),
         Instant::now(),
     );
-    run.held_after("fill 255");
+    run.logged("loaded", 2000 * MS);
+    let gate = lock(&run.ext.shared.logs);
     run.ext.send(Input::Command { id: "a".into() });
-    run.held_after("a n=0");
+    // Taken off the queue: the thread is in `a` and stops at its log line.
+    wait_for("a taken", || run.ext.events.is_empty());
     run.ext.send(Input::Command { id: "b".into() });
     run.set_n(3);
-    assert_eq!(run.settings_then_b(), ["settings n=3", "b n=3"]);
+    drop(gate);
+    assert_eq!(run.handled(), ["a n=0", "settings n=3", "b n=3"]);
 }
 
 /// Settings that arrive while a settings handler runs also come before the
@@ -955,18 +974,21 @@ fn settings_that_arrive_during_a_settings_handler_apply_before_the_next_event() 
     let dir = Scratch::new("settings-during-settings");
     let mut run = start_full(
         DECLARES_N,
-        HELD_AFTER_NEXT_CALL,
+        LOGS_EACH_CALL,
         dir.path(),
         Map::new(),
         Instant::now(),
     );
-    run.held_after("fill 255");
+    run.logged("loaded", 2000 * MS);
+    let gate = lock(&run.ext.shared.logs);
     run.set_n(1);
-    run.held_after("settings n=1");
+    // Taken from its slot: the thread is in the handler and stops at its
+    // log line.
+    wait_for("n=1 taken", || {
+        lock(&run.ext.shared.latest).settings.is_none()
+    });
     run.ext.send(Input::Command { id: "b".into() });
     run.set_n(2);
-    assert_eq!(
-        run.settings_then_b(),
-        ["settings n=1", "settings n=2", "b n=2"]
-    );
+    drop(gate);
+    assert_eq!(run.handled(), ["settings n=1", "settings n=2", "b n=2"]);
 }
