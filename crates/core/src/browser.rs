@@ -719,6 +719,11 @@ impl<E> PendingEdits<E> {
     /// pressed, `chord` is the editing shortcut it is (`page_edit`), and
     /// `ready` whether the page has the keyboard now. A kept chord is let
     /// go when it comes back, and the older ones with it.
+    ///
+    /// `kept_elsewhere` is whether another card's page keeps this event
+    /// (`keeps`): one WebKit hands back to that card, which every card's
+    /// monitor sees, in an order AppKit doesn't define. It passes on to that
+    /// card's monitor, which still sees it, so this page never gets it.
     pub fn key(
         &mut self,
         is_this: impl Fn(&E) -> bool,
@@ -726,6 +731,7 @@ impl<E> PendingEdits<E> {
         at: std::time::Duration,
         chord: Option<PageEdit>,
         ready: bool,
+        kept_elsewhere: bool,
     ) -> PageEditStep {
         if let Some(found) = self.kept.iter().position(|kept| is_this(&kept.event))
             && let Some(kept) = self.kept.drain(..=found).next_back()
@@ -735,6 +741,9 @@ impl<E> PendingEdits<E> {
             } else {
                 PageEditStep::Discard
             };
+        }
+        if kept_elsewhere {
+            return PageEditStep::Pass;
         }
         match chord {
             // Pressed before a chord still kept, it is one WebKit hands back
@@ -757,6 +766,12 @@ impl<E> PendingEdits<E> {
             }
             _ => PageEditStep::Pass,
         }
+    }
+
+    /// Whether this page keeps the event `is_this` tells (one it was handed
+    /// and hasn't answered).
+    pub fn keeps(&self, is_this: impl Fn(&E) -> bool) -> bool {
+        self.kept.iter().any(|kept| is_this(&kept.event))
     }
 
     /// The app took the keyboard from the page: the chords it has now are
@@ -819,7 +834,90 @@ mod tests {
         chord: Option<PageEdit>,
         ready: bool,
     ) -> PageEditStep {
-        pending.key(|e| *e == event, || event, ms(event), chord, ready)
+        pending.key(|e| *e == event, || event, ms(event), chord, ready, false)
+    }
+
+    /// AppKit hands key-down `event` to each card's monitor in `order` (it
+    /// doesn't say which runs first) until one keeps it from the app; `ready`
+    /// is whether each card's page has the keyboard. The card that took the
+    /// key and its step, or `None` when it reached the app (its composer).
+    fn dispatch(
+        cards: &mut [PendingEdits<u32>],
+        order: &[usize],
+        ready: &[bool],
+        event: u32,
+        chord: Option<PageEdit>,
+    ) -> Option<(usize, PageEditStep)> {
+        for &card in order {
+            let elsewhere = (0..cards.len())
+                .filter(|&other| other != card)
+                .any(|other| cards[other].keeps(|e| *e == event));
+            let step = cards[card].key(
+                |e| *e == event,
+                || event,
+                ms(event),
+                chord,
+                ready[card],
+                elsewhere,
+            );
+            if step != PageEditStep::Pass {
+                return Some((card, step));
+            }
+        }
+        None
+    }
+
+    /// Cards A (0) and B (1): A's ⌘V comes back late, after a click gave B's
+    /// page the keyboard. In either monitor order, A's monitor drops it:
+    /// neither B's page nor the app's composer gets it.
+    #[test]
+    fn a_chord_handed_back_late_is_only_its_own_cards() {
+        for order in [[0, 1], [1, 0]] {
+            let mut cards = [PendingEdits::default(), PendingEdits::default()];
+            let paste = Some(PageEdit::Paste);
+            assert_eq!(
+                dispatch(&mut cards, &order, &[true, false], 1, paste),
+                Some((0, PageEditStep::Deliver(PageEdit::Paste)))
+            );
+            // The click outside A's page (its mouse-down monitor).
+            cards[0].lose_keyboard();
+            assert_eq!(
+                dispatch(&mut cards, &order, &[false, true], 1, paste),
+                Some((0, PageEditStep::Discard)),
+                "monitor order {order:?}"
+            );
+            assert!(!cards[0].command("noop:", ms(1)), "A answered it");
+            // B's own chord afterwards is B's.
+            assert_eq!(
+                dispatch(&mut cards, &order, &[false, true], 2, paste),
+                Some((1, PageEditStep::Deliver(PageEdit::Paste)))
+            );
+        }
+    }
+
+    /// The same with a chord B is waiting on, pressed after A's, and the
+    /// keyboard moved to B without A's click monitor seeing it: A's chord is
+    /// still A's to drop, and B's own still B's to perform.
+    #[test]
+    fn a_chord_handed_back_late_leaves_the_other_cards_chords_alone() {
+        for order in [[0, 1], [1, 0]] {
+            let mut cards = [PendingEdits::default(), PendingEdits::default()];
+            let copy = Some(PageEdit::Copy);
+            dispatch(&mut cards, &order, &[true, false], 1, copy);
+            assert_eq!(
+                dispatch(&mut cards, &order, &[false, true], 2, copy),
+                Some((1, PageEditStep::Deliver(PageEdit::Copy)))
+            );
+            assert_eq!(
+                dispatch(&mut cards, &order, &[false, true], 1, copy),
+                Some((0, PageEditStep::Discard)),
+                "monitor order {order:?}"
+            );
+            assert_eq!(
+                dispatch(&mut cards, &order, &[false, true], 2, copy),
+                Some((1, PageEditStep::Perform(PageEdit::Copy)))
+            );
+        }
     }
 
     /// A chord goes to the page first; WebKit handing that same chord back
@@ -901,7 +999,7 @@ mod tests {
         assert!(!pending.command("noop:", ms(1) + PAGE_EDIT_WAIT));
         // A newer chord opens it again.
         let later = ms(1) + PAGE_EDIT_WAIT;
-        pending.key(|_| false, || 2, later, Some(PageEdit::Copy), true);
+        pending.key(|_| false, || 2, later, Some(PageEdit::Copy), true, false);
         assert!(pending.command("noop:", later));
     }
 

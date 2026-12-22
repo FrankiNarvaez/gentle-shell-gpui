@@ -342,6 +342,10 @@ impl LeaderMonitor {
 /// after the page, keeps every command, so the chord's goes past it
 /// (`EditRelay`). A chord the page had when the app took the keyboard
 /// (`give_keyboard_to`) is dropped when it comes back.
+///
+/// A chord handed back comes past every card's monitor, in an order AppKit
+/// doesn't define: each looks at what the other cards keep (`EDIT_CARDS`)
+/// and leaves another card's chord to that card's monitor.
 struct EditMonitor {
     monitor: objc2::rc::Retained<objc2::runtime::AnyObject>,
     /// A click in the window outside the page: the keyboard moves on
@@ -349,6 +353,8 @@ struct EditMonitor {
     clicks: objc2::rc::Retained<objc2::runtime::AnyObject>,
     relay: objc2::rc::Retained<EditRelay>,
     view: objc2::rc::Retained<wry::WryWebView>,
+    /// Its entry in `EDIT_CARDS`.
+    card: std::rc::Weak<KeptEdits>,
 }
 
 impl EditMonitor {
@@ -360,6 +366,8 @@ impl EditMonitor {
         let mtm = objc2::MainThreadMarker::new()?;
         let view = webview.webview();
         let pending: Kept = Default::default();
+        let card = std::rc::Rc::downgrade(&pending);
+        EDIT_CARDS.with_borrow_mut(|cards| cards.push(card.clone()));
         let relay = EditRelay::new(mtm, pending.clone(), host);
         let (page, link) = (view.clone(), relay.clone());
         let (clicked, kept) = (view.clone(), pending.clone());
@@ -392,14 +400,21 @@ impl EditMonitor {
                     flags.contains(Flags::Option),
                 )
             });
+            let is_this = |kept: &objc2::rc::Retained<NSEvent>| std::ptr::eq(&**kept, event);
+            let elsewhere = EDIT_CARDS.with_borrow(|cards| {
+                cards.iter().filter_map(std::rc::Weak::upgrade).any(|card| {
+                    !std::rc::Rc::ptr_eq(&card, &pending) && card.borrow().keeps(is_this)
+                })
+            });
             // The borrow ends here: handing the page the key may bring
             // events back into this monitor.
             let step = pending.borrow_mut().key(
-                |kept| std::ptr::eq(&**kept, event),
+                is_this,
                 || event.retain(),
                 std::time::Duration::from_secs_f64(event.timestamp()),
                 chord,
                 ready,
+                elsewhere,
             );
             match step {
                 PageEditStep::Pass => return ptr.as_ptr(),
@@ -462,6 +477,7 @@ impl EditMonitor {
         };
         let Some(clicks) = clicks else {
             unsafe { NSEvent::removeMonitor(&monitor) };
+            forget_card(&card);
             return None;
         };
         Some(Self {
@@ -469,17 +485,32 @@ impl EditMonitor {
             clicks,
             relay,
             view: page,
+            card,
         })
     }
 }
 
 /// The chords handed to a page, kept (so their address isn't reused) until
 /// WebKit answers them; shared by its monitor and relay.
-type Kept = std::rc::Rc<
-    std::cell::RefCell<
-        gentle_core::browser::PendingEdits<objc2::rc::Retained<objc2_app_kit::NSEvent>>,
-    >,
+type KeptEdits = std::cell::RefCell<
+    gentle_core::browser::PendingEdits<objc2::rc::Retained<objc2_app_kit::NSEvent>>,
 >;
+type Kept = std::rc::Rc<KeptEdits>;
+
+thread_local! {
+    /// Every card's kept chords (main thread), so a card's monitor can tell
+    /// a chord handed back to another card.
+    static EDIT_CARDS: std::cell::RefCell<Vec<std::rc::Weak<KeptEdits>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Take `card` out of `EDIT_CARDS`, with any card that is gone: a card
+/// whose monitor is removed can't take a chord another card leaves to it.
+fn forget_card(card: &std::rc::Weak<KeptEdits>) {
+    EDIT_CARDS.with_borrow_mut(|cards| {
+        cards.retain(|other| !other.ptr_eq(card) && other.strong_count() > 0)
+    });
+}
 
 struct EditRelayIvars {
     pending: Kept,
@@ -582,6 +613,7 @@ impl Drop for EditMonitor {
     fn drop(&mut self) {
         unsafe { objc2_app_kit::NSEvent::removeMonitor(&self.monitor) };
         unsafe { objc2_app_kit::NSEvent::removeMonitor(&self.clicks) };
+        forget_card(&self.card);
         self.relay.leave(&self.view);
     }
 }
