@@ -27,7 +27,7 @@ sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
 The same libraries on Arch and Arch-based distributions:
 
 ```bash
-sudo pacman -S --needed libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader \
+sudo pacman -S --needed base-devel pkgconf libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader \
   libx11 libxcb fontconfig freetype2 webkit2gtk-4.1 gtk3 \
   gstreamer gst-plugins-base
 ```

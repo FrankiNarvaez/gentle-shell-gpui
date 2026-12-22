@@ -10,7 +10,7 @@ How to install, run and update the Gentle Shell app. The [README](../README.md) 
 - Node.js on your PATH (not needed for gentle-ai's managed install on Windows). The app merges in your login shell's PATH, so nvm, fnm and mise work even when you launch the app from Finder; on Windows it reads the PATH saved in the registry, so tools installed after the app started are found too.
 - Rust 1.100 or newer.
 - A C++ compiler, for `simdutf`, a dependency of the terminal engine: Xcode's command line tools on macOS, `g++` on Linux, the C++ build tools of Visual Studio on Windows.
-- Linux also needs the GPUI system libraries, WebKitGTK (the in-app browser) and GStreamer (video backgrounds), for example on Debian or Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libwebkit2gtk-4.1-dev libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`. On Arch and Arch-based distributions (CachyOS, EndeavourOS, Manjaro): `sudo pacman -S --needed libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader libx11 libxcb fontconfig freetype2 webkit2gtk-4.1 gtk3 gstreamer gst-plugins-base`.
+- Linux also needs a C toolchain and `pkg-config`, the GPUI system libraries, WebKitGTK (the in-app browser) and GStreamer (video backgrounds), for example on Debian or Ubuntu: `build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libwebkit2gtk-4.1-dev libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`. On Arch and Arch-based distributions (CachyOS, EndeavourOS, Manjaro): `sudo pacman -S --needed base-devel pkgconf libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader libx11 libxcb fontconfig freetype2 webkit2gtk-4.1 gtk3 gstreamer gst-plugins-base`.
 
 ## First run — Setup checks what's missing
 
@@ -45,7 +45,7 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
    open ~/Applications/"Gentle Shell.app"
    ```
 
-A build from source never updates itself; `git pull` and run `cargo build --release` again.
+A build from source never updates itself. To update it, quit the app and stop its server with the build you have (`./target/release/gentle-shell-server stop`): the app replaces a running server only when it is older, and on Windows a running executable can't be overwritten. Then `git pull`, run `cargo build --release` again and start the app.
 
 ## Options
 
