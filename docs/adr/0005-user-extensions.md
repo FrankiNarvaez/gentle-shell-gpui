@@ -41,6 +41,8 @@ An extension is code written by someone else that runs inside the app's process.
 - **Where things live.** Packages: `<app data>/user-extensions/<id>/`, written by the person. Host-owned state: storage in `<app data>/user-extension-data/<id>/`, the enabled digests and disable reasons in the app's `settings.json`; logs live in memory only. Neither is Gentle Shell's own extension folder, which the app already uses for its RPC extensions.
 - **Phase 1 grants no ambient authority.** No files, network, processes, environment or other extensions' data: private storage, its declared settings, timers and the generic surfaces. `rquickjs` is built without QuickJS's `std`/`os` modules and the app installs no module loader, so `import` fails. `eval` stays; it adds no authority. The host knows which extension a thread belongs to; nothing the script sends can change it, and every message is parsed into a closed set of typed operations, with anything else counted as an error.
 - **A thread is not a security boundary.** A memory-safety bug in QuickJS, or an abort, takes the process with it. That is acceptable while every surface is sandboxed and packages are installed by hand; it is **not** acceptable for an unreviewed catalog. Before a catalog, or before granting `process`, the protocol (plain JSON messages, no shared memory) lets the same extensions move to a separate process without changing their code.
+- **`process` and the terminal surface wait for that process.** Whatever a package's origin (a catalog, a download installed by hand, a folder the person wrote), both stay disabled until extensions run out of process. A separate process contains crashes and keeps the app stable; it is **not** a security sandbox, and it does not reduce what `process` is shown as (*full access*).
+- **Stopping is confirmed, never assumed.** A stop interrupts the extension's code, then the host waits for its thread to end (saving its storage) without blocking the UI thread. Only then may the same extension start again or its package and storage be deleted, and every output, result or surface of an earlier runtime of the same id is dropped by its generation. A thread that does not end within a bounded wait is shown as not stopped: it is not restarted and its storage is not deleted while it lives, until the app restarts (a thread can't be killed; a process can).
 - **Capabilities are classes, shown before enabling** (phase 3): `fs` (paths the person picks), `net` (declared domains), `secrets` (the system keychain) and `process`. `process` is shown as *full access*: an extension that runs commands has the person's authority, and a domain list does not change that. `fs: read` with `net` is shown as able to send files out. Updates that add a capability ask again.
 
 ## Limits
@@ -93,15 +95,17 @@ Setting types: `toggle`, `choice` (`choices` and optional `labels`), `text` (`ma
 | --- | --- | --- |
 | 1 (PRs 1–4 of this series) | Runtime, budgets and throttling, supervisor, notices, canvas overlay, commands in the palette, storage, declared settings with their page in Configuration, packages found in the extensions folder with content-bound consent | A runaway example disabled without affecting the window; the water reminder as an opt-in example (native Hydration stays and is scheduled independently) |
 | 2 | Package manager (preview, permission diff on update, safe archive extraction — rescued from #822, which is free of Wasmtime), managed UI tree on gpui-kit mounted as a real pane (serializable tree, host-owned text input, virtual rows) | A 1,000-row list and a text field that never wait for the extension |
-| 3 | `fs`, `net`, `secrets`, `process`, terminal surface; out-of-process option for `process` | Docker, a database explorer, a terminal tool |
+| 3 | Out-of-process runtime (required before `process` and the terminal surface); `fs`, `net`, `secrets`, `process`, terminal surface | Docker, a database explorer, a terminal tool; a crashing engine that leaves the app running |
 | 4 | WebView panel, only once the notice stacking, Escape and layout failures are fixed and Windows and Linux are measured | PDF preview, an interactive graph |
-| 5 | Declare a stable `api`, TypeScript types, template | The reference extensions run unchanged |
+| 5 | Declare a stable `api`, template | The reference extensions run unchanged |
+
+Experimental TypeScript types for `api: 0` and a development mode (a folder watched and reloaded on change) come as soon as the host waits for a stopped runtime, before phase 5. The development mode has its own consent, separate from that of installed packages, and never applies to them.
 
 ## Consequences
 
 - Maintainers stop owning integrations and start owning a **public contract**. That is why it stays experimental until real extensions have shaped it, and why every surface is general.
 - Some things will never fit: direct GPUI access, native views, per-frame zero-latency interaction (a code editor, an action game). Measured prototype round trips: a notice action reached the extension and its storage in ~7 ms in the app; a click redrawing a managed tree took ~0.5–0.9 ms in a test window.
-- The aggregate heap is bounded only by how many extensions the person enables (32 MiB each); Configuration shows each one's status so a heavy one can be found.
+- The 32 MiB heap bounds QuickJS's allocations, not everything an extension costs (native buffers, frames, queues). The aggregate is bounded first by a maximum number of active extensions, then by a budget shared by all of them for CPU, memory and messages; until the host enforces the maximum, it is bounded only by how many extensions the person enables. Configuration shows each one's status so a heavy one can be found.
 - Not yet proven: Windows and Linux numbers and clock behavior, many extensions drawing on slow hardware, the out-of-process path, the 3.2× vs 0.65× CPU gap of the water reminder.
 
 ## Alternatives rejected
