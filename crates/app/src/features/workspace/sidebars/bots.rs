@@ -2289,8 +2289,11 @@ mod tests {
         relay
             .send(&wire::bots(id(&earlier), &[bot(BOT, "Notes", "/srv")]))
             .unwrap();
-        redraw_until(&mut cx, |cx| drawn(cx, &format!("bot-{STUDIO}-{OTHER}")));
-        drain(&mut cx, &relay);
+        // Messages are handled in order: the read this one asks for means both
+        // answers were.
+        relay.send(&json!({"type": "bots_changed"})).unwrap();
+        next_of(&mut cx, &relay, "bot_list");
+        cx.run_until_parked();
         assert!(drawn(&mut cx, &format!("bot-{STUDIO}-{OTHER}")));
     }
 

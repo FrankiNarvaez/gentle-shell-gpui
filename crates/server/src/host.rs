@@ -5598,6 +5598,12 @@ mod tests {
         let (asking, _, asking_task) = join(&server, Via::Local);
         let (watching, _, watching_task) = join(&server, Via::Tailnet { owner: true });
         let (paired, _, paired_task) = join(&server, Via::Paired);
+        // `hello` goes out before the server counts the client in.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.state.lock().unwrap().clients.len() < 3 {
+            assert!(Instant::now() < deadline, "the clients did not register");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let next =
             |client: &Connection| plain::first_message(client, Duration::from_secs(5)).unwrap();
         let send = |client: &Connection, request: &Value| {
