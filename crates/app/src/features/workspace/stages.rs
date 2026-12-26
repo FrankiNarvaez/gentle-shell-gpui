@@ -2018,6 +2018,125 @@ mod tests {
         });
     }
 
+    /// An agent runs a `gentle-browser` operation.
+    fn agent_runs(
+        ws: &Entity<Workspace>,
+        op: serde_json::Value,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        ws.update_in(cx, |w, window, cx| {
+            let (reply, _answer) = std::sync::mpsc::channel();
+            w.browser_request(op, reply, window, cx);
+        });
+    }
+
+    /// Where an agent took a card with `goto` is the agent's page, even if
+    /// the user had typed the card's previous one: a later open of that URL
+    /// keeps driving it, not the user's copy.
+    #[gpui::test]
+    fn a_typed_card_an_agent_navigates_is_the_agents(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        for url in [CANVAS, "http://localhost:3000/"] {
+            open_blank(&mut cx);
+            cx.simulate_input(url);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        }
+        agent_runs(
+            &ws,
+            serde_json::json!({"op": "goto", "tab": "2", "url": CANVAS}),
+            &mut cx,
+        );
+        // The answer's URL: a headless window has no native view to load it.
+        ws.update(&mut cx, |w, cx| {
+            w.stages[1]
+                .panel
+                .update(cx, |panel, cx| panel.set_url(CANVAS.into(), cx))
+        });
+        agent_runs(
+            &ws,
+            serde_json::json!({"op": "open", "url": CANVAS}),
+            &mut cx,
+        );
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 2);
+            assert!(!w.stages[0].panel.read(cx).is_driven());
+            assert!(w.stages[1].panel.read(cx).is_driven());
+        });
+    }
+
+    /// A typed card an agent opens on the page it already shows (by its URL
+    /// or by its name) becomes the agent's without navigating: a copy the
+    /// user types later in an older card doesn't take its place.
+    #[gpui::test]
+    fn a_typed_card_an_agent_adopts_is_the_agents(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        for name in [None, Some("docs")] {
+            ws.update_in(&mut cx, |w, window, cx| {
+                w.stages.clear();
+                w.open_web("https://example.com/docs".into(), None, false, window, cx)
+            });
+            open_blank(&mut cx);
+            cx.simulate_input(CANVAS);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            ws.update(&mut cx, |w, cx| {
+                w.stages[1]
+                    .panel
+                    .update(cx, |panel, cx| panel.set_name(name.map(Into::into), cx))
+            });
+            agent_runs(
+                &ws,
+                serde_json::json!({"op": "open", "url": CANVAS, "name": name, "show": false}),
+                &mut cx,
+            );
+            ws.update_in(&mut cx, |w, window, cx| {
+                let (user, agent) = (w.stages[0].id, w.stages[1].id);
+                w.set_stage_shown(agent, false, window, cx);
+                w.set_stage_shown(user, true, window, cx);
+            });
+            type_address(&mut cx, CANVAS);
+            agent_runs(
+                &ws,
+                serde_json::json!({"op": "open", "url": CANVAS}),
+                &mut cx,
+            );
+            ws.read_with(&cx, |w, cx| {
+                assert_eq!(w.stages.len(), 2, "{name:?}");
+                let user = w.stages[0].panel.read(cx);
+                assert_eq!(user.url(), CANVAS, "{name:?}");
+                assert!(!user.is_driven(), "{name:?}");
+                assert!(w.stages[1].panel.read(cx).is_driven(), "{name:?}");
+            });
+        }
+    }
+
+    /// An address the web view can't load leaves the card on the page the
+    /// user typed, and still the user's copy: the agent's card keeps
+    /// answering for that page.
+    #[gpui::test]
+    fn a_rejected_address_keeps_the_card_a_typed_copy(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web("https://example.com/docs".into(), None, true, window, cx);
+            w.open_web(CANVAS.into(), Some(1), false, window, cx);
+        });
+        type_address(&mut cx, CANVAS);
+        type_address(&mut cx, "http://example.com:99999/");
+        agent_runs(
+            &ws,
+            serde_json::json!({"op": "open", "url": CANVAS}),
+            &mut cx,
+        );
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 2);
+            let user = w.stages[0].panel.read(cx);
+            assert_eq!(user.url(), CANVAS);
+            assert!(!user.is_driven());
+            assert!(w.stages[1].panel.read(cx).is_driven());
+        });
+    }
+
     /// `gentle-open` of the design canvas's URL leaves the design card
     /// undisturbed, even when an older card was typed to that URL: neither
     /// page reloads.

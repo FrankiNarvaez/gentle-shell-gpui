@@ -945,9 +945,11 @@ impl BrowserPanel {
     pub fn set_driven(&mut self, driven: bool, cx: &mut Context<Self>) {
         if self.driven != driven {
             self.driven = driven;
-            // An agent takes the page: what the user was typing doesn't apply.
+            // An agent takes the page: what the user was typing doesn't
+            // apply, and the card stops being the user's copy.
             if driven {
                 self.editing = None;
+                self.typed = false;
             }
             self.surface
                 .update(cx, |surface, cx| surface.set_live(driven, cx));
@@ -1077,7 +1079,10 @@ impl BrowserPanel {
     /// [`Self::is_typed`]).
     fn navigate_typed(&mut self, url: String, cx: &mut Context<Self>) {
         self.navigate(url.clone(), None, cx);
-        self.typed = self.url == url;
+        // A URL the page can't load left the card, and this, as they were.
+        if self.url == url {
+            self.typed = true;
+        }
     }
 
     /// Whether the page is an address the user typed here rather than one
