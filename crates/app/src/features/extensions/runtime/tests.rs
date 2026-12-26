@@ -470,33 +470,40 @@ fn stop_ends_a_runaway_call_within_200_ms() {
     assert!(!run.seen.iter().any(|o| matches!(o, Output::Disabled(_))));
 }
 
+/// Calls are billed to the CPU share; past half a core nothing more is
+/// called until that use leaves the window. Turns are run by the test, as
+/// how much CPU a thread gets in a while depends on what else is running.
 #[test]
 fn more_than_half_a_core_is_throttled() {
     let dir = Scratch::new("throttle");
-    // 8 ms of CPU every 10 ms: 80 % of a core, 200 runs per 2 s unthrottled.
-    // Past 2.5 s of CPU in 5 s the host holds it near half a core.
-    let code = "
-        let runs = 0, from = -1, done = false;
-        gentle.every(10, () => {
+    let code = "gentle.every(10, () => {
             const s = gentle.uptime();
             while (gentle.uptime() - s < 8) {}
-            runs++;
-            const now = gentle.uptime();
-            if (from < 0 && now >= 4000) from = runs;
-            if (!done && from >= 0 && now >= 6000) { done = true; gentle.log('runs ' + (runs - from)); }
+            gentle.log('ran');
         });";
-    let mut run = start(code, dir.path());
-    run.logged("runs ", 9000 * MS);
-    let line = run
-        .ext
-        .logs()
-        .into_iter()
-        .find(|l| l.starts_with("runs "))
-        .unwrap();
-    let runs: u32 = line[5..].parse().unwrap();
-    eprintln!("throttled: {runs} runs between 4 s and 6 s (200 unthrottled)");
-    assert!(runs < 160, "{runs} runs");
-    assert!(!run.seen.iter().any(|o| matches!(o, Output::Disabled(_))));
+    with_worker(code, dir.path(), |worker, shared| {
+        let turn = |worker: &mut Worker| {
+            std::thread::sleep(20 * MS);
+            let now = worker.now();
+            worker.step(now);
+            lock(&shared.logs).lines().filter(|l| *l == "ran").count()
+        };
+        // Exactly half a core so far, loading aside: the calls go on until
+        // theirs is billed.
+        worker.share = CpuShare::default();
+        worker.share.record(worker.now(), SHARE_WINDOW / 2);
+        let started = Instant::now();
+        let mut ran = 0;
+        while !worker.share.throttled(worker.now()) {
+            assert!(started.elapsed() < 4000 * MS, "{ran} calls, none billed");
+            ran = turn(worker);
+        }
+        assert!(ran > 0);
+        assert_eq!(turn(worker), ran, "called while throttled");
+        // That use is now older than the window.
+        worker.app_start -= SHARE_WINDOW + 100 * MS;
+        assert_eq!(turn(worker), ran + 1);
+    });
 }
 
 #[test]
