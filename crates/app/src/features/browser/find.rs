@@ -205,6 +205,25 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    /// The page became another document (`Started`): what the old one
+    /// answered no longer holds. Once the new one loaded, an open bar's
+    /// query is found in it.
+    pub(super) fn follow_load(&mut self, event: wry::PageLoadEvent, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_mut().filter(|find| find.open) else {
+            return;
+        };
+        match event {
+            wry::PageLoadEvent::Started => {
+                find.generation += 1;
+                self.show_count(Cursor::default(), cx);
+            }
+            wry::PageLoadEvent::Finished => {
+                let query = find.bar.read(cx).query(cx);
+                self.search(&query, cx);
+            }
+        }
+    }
+
     fn show_count(&mut self, cursor: Cursor, cx: &mut Context<Self>) {
         if let Some(find) = &mut self.find {
             find.cursor = cursor;
@@ -223,7 +242,78 @@ impl BrowserPanel {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::TestAppContext;
+    use wry::PageLoadEvent;
+
     use super::{find_script, match_count, match_gone};
+    use crate::features::browser::BrowserPanel;
+
+    /// When the page becomes another document an open bar drops what the old
+    /// one answered, a late answer included, and finds its query again once
+    /// the new one loaded, also when the old one had no match. A closed bar
+    /// asks the page nothing.
+    #[gpui::test]
+    fn a_new_document_is_searched_again_for_the_open_bars_query(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::find_bar::bind_keys(cx);
+        });
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        // How many matches the page has now, and how often it was searched.
+        let (matches, searches) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let page = (matches.clone(), searches.clone());
+        panel.update(cx, |panel, cx| {
+            panel.surface().clone().update(cx, |surface, _| {
+                surface.page = Some(Box::new(move |script| {
+                    if script.contains(r#"__gentleFind.find("needle""#) {
+                        page.1.set(page.1.get() + 1);
+                        return page.0.get().to_string();
+                    }
+                    "0".into()
+                }))
+            })
+        });
+        let load = |event, cx: &mut gpui_kit::VisualTestContext| {
+            panel.read_with(cx, |panel, cx| panel.surface().read(cx).report_load(event));
+            cx.run_until_parked();
+        };
+        let cursor = |cx: &gpui_kit::VisualTestContext| {
+            panel.read_with(cx, |panel, _| {
+                let cursor = panel.find.as_ref().expect("opened").cursor;
+                (cursor.index(), cursor.count)
+            })
+        };
+        panel.update_in(cx, |panel, window, cx| panel.open_find(window, cx));
+        cx.simulate_input("needle");
+        cx.run_until_parked();
+        assert_eq!(cursor(cx), (None, 0));
+
+        matches.set(3);
+        load(PageLoadEvent::Started, cx);
+        load(PageLoadEvent::Finished, cx);
+        assert_eq!(cursor(cx), (Some(0), 3), "found in the new document");
+
+        // The old document's answer arrives after the new one started.
+        panel.update(cx, |panel, cx| panel.search("needle", cx));
+        panel.read_with(cx, |panel, cx| {
+            panel.surface().read(cx).report_load(PageLoadEvent::Started)
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor(cx), (None, 0), "the old answers are gone");
+        matches.set(1);
+        load(PageLoadEvent::Finished, cx);
+        assert_eq!(cursor(cx), (Some(0), 1));
+
+        cx.simulate_keystrokes("escape");
+        let before = searches.get();
+        load(PageLoadEvent::Started, cx);
+        load(PageLoadEvent::Finished, cx);
+        assert_eq!(searches.get(), before, "a closed bar searches nothing");
+    }
 
     /// The page's answer is a JSON number; a script that failed in the page
     /// answers something else, which counts as no matches.

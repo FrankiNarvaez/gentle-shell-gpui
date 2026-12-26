@@ -248,8 +248,8 @@ struct Find {
     /// The query compiled for the grid, shared with the paint that
     /// highlights its matches on screen; `None` while closed or empty.
     regex: Rc<RefCell<Option<RegexSearch>>>,
-    /// The current match, its lines counted from the top of the scrollback
-    /// (see [`shift_lines`]): output written since doesn't move it.
+    /// The current match, its lines counted from the first one ever printed
+    /// (see [`lines_above`]): output written since doesn't move it.
     current: Option<Match>,
     _events: Subscription,
 }
@@ -270,11 +270,19 @@ fn find_all(term: &Crosswords<Listener>, regex: &mut RegexSearch) -> Vec<Match> 
     RegexIter::new(start, end, Direction::Right, term, regex).collect()
 }
 
-/// `found` with its lines moved by `lines`: by the scrollback's size between
-/// the grid's lines (the screen's top is line 0, so they change with every
-/// line of output) and lines counted from the top of the scrollback.
+/// The lines above the screen, those the full scrollback dropped included: a
+/// grid line plus these is its place counted from the first line ever
+/// printed, which output written since doesn't move. Wraps past `i32`, as
+/// [`shift_lines`] does.
+fn lines_above(term: &Crosswords<Listener>) -> i32 {
+    (term.lines_evicted() as i64 + term.history_size() as i64) as i32
+}
+
+/// `found` with its lines moved by `lines`: by [`lines_above`] between the
+/// grid's lines (the screen's top is line 0, so they change with every line
+/// of output) and lines counted from the first one ever printed.
 fn shift_lines(found: &Match, lines: i32) -> Match {
-    let shift = |pos: &Pos| Pos::new(Line(pos.row.0 + lines), pos.col);
+    let shift = |pos: &Pos| Pos::new(Line(pos.row.0.wrapping_add(lines)), pos.col);
     shift(found.start())..=shift(found.end())
 }
 
@@ -1543,13 +1551,17 @@ impl TerminalView {
             return;
         };
         let mut term = self.term.lock();
-        let history = term.history_size() as i32;
+        let above = lines_above(&term);
         let matches = match find.regex.borrow_mut().as_mut() {
             Some(regex) => find_all(&term, regex),
             None => Vec::new(),
         };
         let count = matches.len();
-        let cursor = match find.current.as_ref().map(|m| shift_lines(m, -history)) {
+        let cursor = match find
+            .current
+            .as_ref()
+            .map(|m| shift_lines(m, above.wrapping_neg()))
+        {
             None => Cursor::new(count),
             Some(current) => {
                 // Where the current match is among the matches found now; it
@@ -1573,7 +1585,7 @@ impl TerminalView {
             term.scroll_to_pos(*current.start());
         }
         drop(term);
-        find.current = current.map(|m| shift_lines(&m, history));
+        find.current = current.map(|m| shift_lines(&m, above));
         find.bar.update(cx, |bar, cx| bar.set_count(cursor, cx));
         cx.notify();
     }
@@ -2489,7 +2501,7 @@ struct Batch {
 }
 
 /// What find highlights in a frame: every match of `regex` on screen, and
-/// `current` (in the grid's lines) stronger.
+/// `current` (as [`Find::current`]) stronger.
 struct FindPaint<'a> {
     regex: &'a mut RegexSearch,
     current: Option<Match>,
@@ -2685,7 +2697,11 @@ fn build_frame(
             let end = Pos::new(bottom, term.last_column());
             let found: Vec<Match> =
                 RegexIter::new(start, end, Direction::Right, term, regex).collect();
-            (found, current)
+            let above = lines_above(term);
+            (
+                found,
+                current.map(|m| shift_lines(&m, above.wrapping_neg())),
+            )
         }
         None => (Vec::new(), None),
     };
@@ -3293,16 +3309,12 @@ impl Render for TerminalView {
                     let _ = connection.resize(size.rows, size.cols);
                 }
                 let mut regex = find.as_ref().map(|(regex, _)| regex.borrow_mut());
-                let history = term.history_size() as i32;
                 let find = regex
                     .as_mut()
                     .and_then(|regex| regex.as_mut())
-                    .map(|regex| {
-                        let current = find.as_ref().and_then(|(_, current)| current.as_ref());
-                        FindPaint {
-                            regex,
-                            current: current.map(|m| shift_lines(m, -history)),
-                        }
+                    .map(|regex| FindPaint {
+                        regex,
+                        current: find.as_ref().and_then(|(_, current)| current.clone()),
                     });
                 let mut images = images.borrow_mut();
                 // Pasted pictures the budget let go since the last frame, the
@@ -5962,8 +5974,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -5987,8 +6002,11 @@ mod tests {
         let plain = build_frame(
             &mut term,
             &mut ImageStore::default(),
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -5997,8 +6015,8 @@ mod tests {
         assert!(plain.backgrounds.is_empty());
     }
 
-    /// The current match's first line counted from the top of the
-    /// scrollback, and whether the screen shows it.
+    /// The current match's first line counted from the first one ever
+    /// printed, and whether the screen shows it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn current_match(
         view: &gpui_kit::Entity<super::TerminalView>,
@@ -6008,7 +6026,7 @@ mod tests {
             let current = view.find.as_ref()?.current.clone()?;
             let term = view.term.lock();
             let offset = term.display_offset() as i32;
-            let line = current.start().row.0 - term.history_size() as i32;
+            let line = current.start().row.0 - super::lines_above(&term);
             let shown = line >= -offset && line < term.screen_lines() as i32 - offset;
             Some((current.start().row.0, shown))
         })
@@ -6111,6 +6129,89 @@ mod tests {
         cx.simulate_keystrokes(chord);
         assert!(open(&cx));
         assert_eq!(current_match(&view, &cx), Some((0, true)));
+    }
+
+    /// With the scrollback full, new output drops its oldest lines: the
+    /// current match stays on its text, painted and as the place Enter moves
+    /// from; once dropped itself nothing is painted as current, and Enter
+    /// goes to the first match left.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_current_match_stays_on_its_text_once_the_scrollback_is_full(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(std::env::temp_dir(), silent_shell, window, cx)
+        });
+        let write = |lines: usize, text: &str, cx: &VisualTestContext| {
+            let output: String = (0..lines).map(|n| format!("{text} {n}\r\n")).collect();
+            view.read_with(cx, |view, _| {
+                Processor::default().advance(&mut *view.term.lock(), output.as_bytes())
+            })
+        };
+        // The text of the row the frame paints the current match on.
+        let painted = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let find = view.find.as_ref()?;
+                let mut regex = find.regex.borrow_mut();
+                let frame = build_frame(
+                    &mut view.term.lock(),
+                    &mut ImageStore::default(),
+                    &mut Paths {
+                        pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                        links: &mut Links::default(),
+                    },
+                    Pointer::default(),
+                    point(px(0.), px(0.)),
+                    cell(true),
+                    true,
+                    Some(super::FindPaint {
+                        regex: regex.as_mut()?,
+                        current: find.current.clone(),
+                    }),
+                );
+                let strong = super::find_color(true);
+                let (bounds, _) = frame.backgrounds.iter().find(|(_, c)| *c == strong)?;
+                let row = (bounds.origin.y / cell(true).size.height) as usize;
+                let text = frame.batches.iter().filter(|batch| batch.row == row);
+                Some(text.map(|batch| batch.text.as_str()).collect::<String>())
+            })
+        };
+        let evicted =
+            |cx: &VisualTestContext| view.read_with(cx, |view, _| view.term.lock().lines_evicted());
+        // More output, until the scrollback dropped its first `lines` lines.
+        let drop_lines = |lines: u64, cx: &VisualTestContext| {
+            while evicted(cx) < lines {
+                write(1, "more", cx);
+            }
+        };
+        write(20, "#", &cx);
+        write(SCROLLBACK_LINES, "more", &cx);
+        drop_lines(10, &cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.find_in_view(&super::FindInView, window, cx)
+            })
+        });
+        cx.simulate_input("#");
+        cx.run_until_parked();
+        // The first line left; the bar took rows from the screen, which
+        // dropped some lines too.
+        let first = evicted(&cx);
+        assert!(first < 15, "lines to find are left: {first}");
+        let line = |n: u64| Some(format!("# {n}"));
+        cx.simulate_keystrokes("enter enter");
+        assert_eq!(painted(&cx), line(first + 2));
+
+        drop_lines(first + 1, &cx);
+        assert_eq!(painted(&cx), line(first + 2), "painted on its text");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(painted(&cx), line(first + 3), "moved from its text");
+
+        drop_lines(first + 5, &cx);
+        assert_eq!(painted(&cx), None, "it was dropped");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(painted(&cx), line(first + 5));
     }
 
     #[test]
@@ -8911,6 +9012,7 @@ bind '"\C-v": "handed\n"'
                     point(px(0.), px(0.)),
                     metrics,
                     true,
+                    None,
                 );
                 assert_eq!(frame.link_bounds.len(), 3);
                 let width = metrics.size.width;
@@ -9714,6 +9816,7 @@ bind '"\C-v": "handed\n"'
                     view.geometry.borrow().origin,
                     metrics,
                     true,
+                    None,
                 );
                 let accented = frame
                     .batches

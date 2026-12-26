@@ -46,6 +46,10 @@ fn shared_pump(cx: &App) -> Rc<Task<()>> {
     })
 }
 
+/// What stands for the page in tests: its answer to a script.
+#[cfg(test)]
+type TestPage = Box<dyn Fn(&str) -> String>;
+
 pub struct WebSurface {
     url: String,
     /// Runs before the page's own scripts, on every load.
@@ -84,6 +88,11 @@ pub struct WebSurface {
     popups: Option<super::Popups>,
     /// Where Esc the page didn't use goes; see [`Self::relay_escape`].
     escapes: Option<super::Escapes>,
+    /// Where the page's loads go; see [`Self::follow_loads`].
+    loads: Option<super::Loads>,
+    /// Stands for the page a headless window can't run: answers each script.
+    #[cfg(test)]
+    pub(super) page: Option<TestPage>,
     #[cfg(target_os = "macos")]
     pub(super) pane_leader: super::PaneLeaderSlot,
     /// Where the find chord pressed in the page goes; see
@@ -125,6 +134,9 @@ impl WebSurface {
             _window_moves: None,
             popups: None,
             escapes: None,
+            loads: None,
+            #[cfg(test)]
+            page: None,
             #[cfg(target_os = "macos")]
             pane_leader: Default::default(),
             #[cfg(target_os = "macos")]
@@ -154,6 +166,22 @@ impl WebSurface {
     /// app otherwise. Takes effect on the next native view.
     pub fn relay_escape(&mut self, escapes: super::Escapes) {
         self.escapes = Some(escapes);
+    }
+
+    /// Tell `loads` whenever the page is another document (a link followed in
+    /// it, a reload, a view built again) and whenever one finished loading.
+    /// Takes effect on the next native view.
+    pub(super) fn follow_loads(&mut self, loads: super::Loads) {
+        self.loads = Some(loads);
+    }
+
+    /// What the native view does as the page loads, for tests (a headless
+    /// window has no native view).
+    #[cfg(test)]
+    pub(super) fn report_load(&self, event: wry::PageLoadEvent) {
+        if let Some(loads) = &self.loads {
+            let _ = loads.try_send(event);
+        }
     }
 
     /// Send the find chord pressed in the page to `finds` (the browser card
@@ -243,6 +271,11 @@ impl WebSurface {
 
     /// Run `script`; `done` gets its value as JSON. False when no view runs.
     pub fn evaluate_with(&self, script: &str, done: impl Fn(String) + Send + 'static) -> bool {
+        #[cfg(test)]
+        if let Some(page) = &self.page {
+            done(page(script));
+            return true;
+        }
         match &self.view {
             Some(view) => {
                 view.evaluate_with(script, done);
@@ -431,6 +464,7 @@ impl WebSurface {
         let relays = super::Relays {
             popups: self.popups.clone(),
             escapes: self.escapes.clone(),
+            loads: self.loads.clone(),
         };
         let background = page_background();
         let handle = window.window_handle();

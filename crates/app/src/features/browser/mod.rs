@@ -122,6 +122,10 @@ type Popups = async_channel::Sender<String>;
 /// Where Esc a page didn't use goes ([`ESCAPE_SCRIPT`]): its card.
 type Escapes = async_channel::Sender<()>;
 
+/// Where a page's loads go: `Started` once it is another document, `Finished`
+/// once that one loaded.
+type Loads = async_channel::Sender<wry::PageLoadEvent>;
+
 /// Where the find chord pressed in a page goes (macOS, see
 /// [`native_find_stroke`]): its card, which opens its find bar.
 #[cfg(target_os = "macos")]
@@ -131,6 +135,7 @@ type Finds = async_channel::Sender<()>;
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
+    loads: Option<Loads>,
 }
 
 /// Host input only. Never exposed to `relay`, `isolate` or page automation.
@@ -223,8 +228,9 @@ const ESCAPE_MESSAGE: &str = "gentle:escape";
 
 /// `builder` handing `relays` what the page asks for: new-window requests,
 /// instead of opening a window (a sandbox's own rule, set after, still
-/// denies them), and Esc the page didn't use. Any page could post that
-/// message itself; all it can do is restore its own card.
+/// denies them), and Esc the page didn't use; and telling them its loads. Any
+/// page could post the Esc message itself; all it can do is restore its own
+/// card.
 fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBuilder<'a> {
     let builder = match relays.popups {
         Some(popups) => builder.with_new_window_req_handler(move |url, _| {
@@ -232,6 +238,12 @@ fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBu
                 let _ = popups.try_send(url);
             }
             wry::NewWindowResponse::Deny
+        }),
+        None => builder,
+    };
+    let builder = match relays.loads {
+        Some(loads) => builder.with_on_page_load_handler(move |event, _| {
+            let _ = loads.try_send(event);
         }),
         None => builder,
     };
@@ -656,6 +668,8 @@ pub struct BrowserPanel {
     _escapes: Task<()>,
     /// Find in the page, once the find chord was pressed on the card.
     find: Option<find::Find>,
+    /// The page's loads: an open find bar finds its query in each new one.
+    _loads: Task<()>,
     /// The find chord pressed in the page (macOS): opens the find bar.
     #[cfg(target_os = "macos")]
     _finds: Task<()>,
@@ -724,10 +738,12 @@ impl BrowserPanel {
         #[cfg(target_os = "macos")]
         let (finds, found) = async_channel::bounded(1);
         let (popups, popped) = async_channel::bounded::<String>(8);
+        let (loads, loaded) = async_channel::unbounded();
         let surface = cx.new(|_| {
             let mut surface = WebSurface::new(url.clone(), None);
             surface.follow_popups(popups);
             surface.relay_escape(escapes);
+            surface.follow_loads(loads);
             #[cfg(target_os = "macos")]
             surface.relay_find(finds);
             surface
@@ -764,6 +780,16 @@ impl BrowserPanel {
                 }
             }
         });
+        let loaded = cx.spawn(async move |this, cx| {
+            while let Ok(event) = loaded.recv().await {
+                if this
+                    .update(cx, |this, cx| this.follow_load(event, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
         Self {
             url,
             label,
@@ -791,6 +817,7 @@ impl BrowserPanel {
             focus: cx.focus_handle(),
             _escapes: escaped,
             find: None,
+            _loads: loaded,
             #[cfg(target_os = "macos")]
             _finds: found,
             _popups: popped,

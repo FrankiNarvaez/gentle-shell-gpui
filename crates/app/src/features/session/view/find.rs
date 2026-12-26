@@ -4,19 +4,23 @@
 //!
 //! Rows off screen are not rendered, so matches come from the transcript's
 //! own text and cover the whole conversation. Highlights paint in the
-//! answers' Markdown views ([`TextViewState`]) as they exist; a message you
-//! sent and a notice only scroll into view.
+//! answers' Markdown views ([`TextViewState`]) as they exist and in the open
+//! thoughts as they draw; a message you sent and a notice only scroll into
+//! view.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use gentle_core::find::Cursor;
-use gentle_core::transcript::{Block, Item};
+use gentle_core::transcript::{Block, Item, steps};
 use gpui_kit::base::text::{RangeHighlight, RenderedText};
 use gpui_kit::component::text::TextViewState;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::SessionView;
+use super::transcript_list::GroupRow;
+use super::{THINKING, fold_key, thought_live};
 use crate::shared::find_bar::{FindBar, FindEvent, FindInView};
 use crate::shared::ui;
 
@@ -30,9 +34,10 @@ pub(in crate::features::session) struct Match {
 }
 
 /// The text each block of `item` shows, as find searches it: what you
-/// typed (attached files show as cards), an answer's text blocks, a
-/// notice. Thinking and steps fold away, so they are not searched.
-fn searchable(item: &Item) -> Vec<(usize, &str)> {
+/// typed (attached files show as cards), an answer's text blocks and, while
+/// `thinking` shows, its thoughts (trimmed, as drawn), a notice. Steps are
+/// not searched.
+fn searchable(item: &Item, thinking: bool) -> Vec<(usize, &str)> {
     match item {
         Item::User { text, .. } => vec![(0, gentle_core::attachments::typed(text))],
         Item::Assistant { blocks, .. } => blocks
@@ -40,6 +45,7 @@ fn searchable(item: &Item) -> Vec<(usize, &str)> {
             .enumerate()
             .filter_map(|(ix, block)| match block {
                 Block::Text(text) => Some((ix, text.as_str())),
+                Block::Thinking(text) if thinking => Some((ix, text.trim())),
                 _ => None,
             })
             .collect(),
@@ -49,11 +55,12 @@ fn searchable(item: &Item) -> Vec<(usize, &str)> {
 }
 
 /// Every match of `query` in `items`, the first of which is item `from`,
-/// in conversation order.
+/// in conversation order; its thoughts too when `thinking` shows.
 pub(in crate::features::session) fn conversation_matches(
     items: &[Item],
     from: usize,
     query: &str,
+    thinking: bool,
 ) -> Vec<Match> {
     let mut found = Vec::new();
     if query.is_empty() {
@@ -61,7 +68,7 @@ pub(in crate::features::session) fn conversation_matches(
     }
     let matcher = gentle_core::find::Matcher::new(query);
     for (item, entry) in (from..).zip(items) {
-        for (block, text) in searchable(entry) {
+        for (block, text) in searchable(entry, thinking) {
             found.extend(matcher.matches(text).into_iter().map(|range| Match {
                 item,
                 block,
@@ -148,7 +155,8 @@ impl SessionView {
         let Some(find) = self.find.as_mut() else {
             return;
         };
-        find.matches = conversation_matches(&self.transcript.items, 0, &query);
+        find.matches =
+            conversation_matches(&self.transcript.items, 0, &query, self.list.thinking());
         find.cursor = Cursor::new(find.matches.len());
         find.query = query;
         self.go_to_match(cx);
@@ -174,6 +182,7 @@ impl SessionView {
         let current = cursor.index().map(|ix| find.matches[ix].clone());
         find.reveal = current.as_ref().map(|m| (m.item, m.block));
         if let Some(found) = current {
+            self.unfold_match(&found, cx);
             // Its answer's Markdown, to paint and reveal in right away.
             self.ensure_markdown(found.item, cx);
             self.live.glide = None;
@@ -184,6 +193,98 @@ impl SessionView {
         }
         self.paint_find(cx);
         cx.notify();
+    }
+
+    /// Unfold what hides `found`: the run of steps its item is in and, for a
+    /// match in a thought, the thought.
+    fn unfold_match(&mut self, found: &Match, cx: &mut Context<Self>) {
+        if matches!(
+            self.list.group(found.item),
+            Some(GroupRow::Summary | GroupRow::Hidden)
+        ) && let Some(run) = steps::step_run(
+            &self.transcript.items,
+            found.item,
+            self.list.thinking(),
+            self.list.running(),
+        ) {
+            self.toggle_group(run.start, cx);
+        }
+        if let Some(Item::Assistant {
+            blocks, streaming, ..
+        }) = self.transcript.items.get(found.item)
+            && matches!(blocks.get(found.block), Some(Block::Thinking(_)))
+            && !self.thought_open(
+                found.item,
+                found.block,
+                thought_live(blocks, *streaming, found.block),
+            )
+        {
+            self.toggle(fold_key(found.item, found.block, THINKING), cx);
+        }
+    }
+
+    /// The thought `text` of block `block` of item `item` with its matches
+    /// highlighted; the current one, just moved to, scrolls into view.
+    pub(super) fn found_in_thought(
+        &self,
+        item: usize,
+        block: usize,
+        text: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(find) = self.find.as_ref() else {
+            return text.into_any_element();
+        };
+        let key = (item, block);
+        let first = find.matches.partition_point(|m| (m.item, m.block) < key);
+        let current = find.cursor.index();
+        let mut reveal = None;
+        let highlights: Vec<_> = (first..)
+            .zip(&find.matches[first..])
+            .take_while(|(_, m)| (m.item, m.block) == key)
+            .map(|(n, m)| {
+                if Some(n) == current && find.reveal == Some(key) {
+                    reveal = Some(m.range.start);
+                }
+                let style = HighlightStyle {
+                    background_color: Some(match_color(Some(n) == current)),
+                    ..Default::default()
+                };
+                (m.range.clone(), style)
+            })
+            .collect();
+        if highlights.is_empty() {
+            return text.into_any_element();
+        }
+        let text = StyledText::new(text).with_highlights(highlights);
+        let layout = text.layout().clone();
+        let view = cx.weak_entity();
+        div()
+            .relative()
+            .child(text)
+            // After the text, whose lines are placed by then.
+            .when_some(reveal, |this, start| {
+                this.child(
+                    canvas(
+                        move |_, window, cx| {
+                            if let Some(origin) = layout.position_for_index(start) {
+                                window.request_autoscroll(Bounds::new(
+                                    origin,
+                                    size(px(1.), layout.line_height()),
+                                ));
+                            }
+                            let _ = view.update(cx, |this, _| {
+                                if let Some(find) = this.find.as_mut() {
+                                    find.reveal = None;
+                                }
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute(),
+                )
+            })
+            .into_any_element()
     }
 
     /// Escape or the close button: hide the bar, clear the highlights and
@@ -219,6 +320,7 @@ impl SessionView {
             self.transcript.items.get(from..).unwrap_or_default(),
             from,
             &find.query,
+            self.list.thinking(),
         ));
         if matches == find.matches {
             return;
@@ -282,13 +384,10 @@ impl SessionView {
                 block
                     .filter_map(|n| {
                         let range = rendered.range_for_source(find.matches[n].range.clone())?;
-                        let color = if Some(n) == current {
+                        if Some(n) == current {
                             reveal = Some(range.clone());
-                            ui::petal().opacity(0.55)
-                        } else {
-                            ui::petal().opacity(0.22)
-                        };
-                        Some(RangeHighlight::new(range, color))
+                        }
+                        Some(RangeHighlight::new(range, match_color(Some(n) == current)))
                     })
                     .collect()
             } else {
@@ -312,6 +411,11 @@ impl SessionView {
             false
         });
     }
+}
+
+/// A match's background, the current one stronger.
+fn match_color(current: bool) -> Hsla {
+    ui::petal().opacity(if current { 0.55 } else { 0.22 })
 }
 
 fn paint(
@@ -350,7 +454,7 @@ mod tests {
                 images: Vec::new(),
             },
             answer(vec![
-                Block::Thinking("needle in thought".into()),
+                Block::Thinking("\n needle in thought".into()),
                 Block::ToolCall,
                 Block::Text("a needle, another NEEDLE".into()),
             ]),
@@ -367,20 +471,25 @@ mod tests {
         ];
         let at = |item, block, range| Match { item, block, range };
         assert_eq!(
-            conversation_matches(&items, 0, "needle"),
+            conversation_matches(&items, 0, "needle", true),
             vec![
                 at(0, 0, 9..15),
+                // Counted in the thought as drawn, trimmed.
+                at(1, 0, 0..6),
                 at(1, 2, 2..8),
                 at(1, 2, 18..24),
                 at(3, 0, 0..6),
             ]
         );
+        // With thinking hidden its thoughts are not searched.
+        assert_eq!(conversation_matches(&items, 0, "thought", true).len(), 1);
+        assert!(conversation_matches(&items, 0, "thought", false).is_empty());
         // Items after `from` are numbered from it.
         assert_eq!(
-            conversation_matches(&items[3..], 3, "needle"),
+            conversation_matches(&items[3..], 3, "needle", true),
             vec![at(3, 0, 0..6)]
         );
-        assert!(conversation_matches(&items, 0, "").is_empty());
+        assert!(conversation_matches(&items, 0, "", true).is_empty());
     }
 
     #[test]
@@ -389,6 +498,6 @@ mod tests {
             text: "look here\n\nAttached files:\n- /tmp/here.rs".into(),
             images: Vec::new(),
         }];
-        assert_eq!(conversation_matches(&items, 0, "here").len(), 1);
+        assert_eq!(conversation_matches(&items, 0, "here", true).len(), 1);
     }
 }

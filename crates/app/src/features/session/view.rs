@@ -1518,7 +1518,7 @@ impl SessionView {
                             }
                         }
                         Block::Thinking(text) if show_thinking && !text.trim().is_empty() => {
-                            let live = *streaming && block_ix + 1 == blocks.len();
+                            let live = thought_live(blocks, *streaming, block_ix);
                             thinking_live |= live;
                             after_thought = true;
                             column =
@@ -1726,6 +1726,12 @@ impl SessionView {
         !self.live.answer_done.is_empty()
     }
 
+    /// Whether thought `block_ix` of item `ix` shows its text: live ones read
+    /// along, finished ones fold away, and a click flips either.
+    fn thought_open(&self, ix: usize, block_ix: usize, live: bool) -> bool {
+        live != self.expanded.contains(&fold_key(ix, block_ix, THINKING))
+    }
+
     fn render_thinking(
         &self,
         ix: usize,
@@ -1735,8 +1741,7 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) -> Div {
         let key = fold_key(ix, block_ix, THINKING);
-        // Live thoughts read along; finished ones fold away. A click flips either.
-        let open = live != self.expanded.contains(&key);
+        let open = self.thought_open(ix, block_ix, live);
         let elapsed = self.live.thinking.get(&(ix, block_ix)).map(Span::elapsed);
         let star = div()
             .text_color(if live { ui::info() } else { ui::faint() })
@@ -1798,7 +1803,7 @@ impl SessionView {
                 }
                 .map(|cell| cell.get_or_init(|| text.trim().to_string().into()).clone())
                 .unwrap_or_else(|| text.trim().to_string().into());
-                this.child(thought_text(shown))
+                this.child(thought_body().child(self.found_in_thought(ix, block_ix, shown, cx)))
             })
     }
 
@@ -4298,16 +4303,25 @@ fn code_preview(code: &str, language: Option<&str>) -> Option<(String, usize)> {
     ))
 }
 
+/// Whether block `ix` of an answer's `blocks` is the thought being written.
+fn thought_live(blocks: &[Block], streaming: bool, ix: usize) -> bool {
+    streaming && ix + 1 == blocks.len()
+}
+
 /// A thought's text as the conversation shows it: plain, set in under its
 /// header, italic and muted.
 pub(super) fn thought_text(text: SharedString) -> Div {
+    thought_body().child(text)
+}
+
+/// Where a thought's text goes; see [`thought_text`].
+fn thought_body() -> Div {
     div()
         .ml(rems(5. / 16.))
         .pl_3()
         .text_size(rems(13. / 16.))
         .italic()
         .text_color(ui::muted())
-        .child(text)
 }
 
 /// Along the top of a fenced block in an answer, after Tern's: its

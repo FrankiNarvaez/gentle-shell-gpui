@@ -9467,6 +9467,68 @@ fn find_counts_the_whole_conversation_and_goes_round_its_matches(cx: &mut TestAp
     assert_eq!(find_cursor(&view, cx), (None, 0), "no results");
 }
 
+/// Find reads the thinking the conversation shows: going to a match there
+/// unfolds the run of steps it is in and the thought, paints it and scrolls
+/// to its line. With thinking hidden it isn't found.
+#[gpui::test]
+fn find_reads_thinking_and_unfolds_the_thought_it_goes_to(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item, ToolStatus};
+    let (view, cx) = find_tab(cx);
+    let lines = "a line\n".repeat(300);
+    view.update(cx, |view, cx| {
+        let items = &mut view.transcript.items;
+        items.push(Item::Assistant {
+            blocks: vec![
+                Block::Thinking(format!("\n\n{lines}a quokka\n{lines}")),
+                Block::ToolCall,
+            ],
+            streaming: false,
+            error: None,
+        });
+        items.push(Item::Tool {
+            call_id: "read-1".into(),
+            name: "read".into(),
+            args: json!({"path": "a.rs"}),
+            status: ToolStatus::Done,
+            output: String::new(),
+            images: Vec::new(),
+            details: json!(null),
+            duration_ms: None,
+        });
+        view.transcript.touch_all();
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!drawn(cx, "thinking-63-0"), "folded in its run of steps");
+
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("q u o k k a");
+    cx.run_until_parked();
+    assert_eq!(find_cursor(&view, cx), (Some(0), 1));
+    assert_eq!(find_item(&view, cx), 63);
+    assert!(drawn(cx, "thinking-63-0"), "its run of steps unfolded");
+    // The match is on the thought's middle line, far below its first one.
+    view.read_with(cx, |view, _| {
+        let state = view.list.state();
+        let list = state.viewport_bounds();
+        let row = state.bounds_for_item(64).expect("on screen");
+        assert!(row.size.height > list.size.height * 4., "{row:?}");
+        let middle = row.center().y;
+        assert!(
+            list.top() <= middle && middle <= list.bottom(),
+            "the list scrolled to the match: {row:?} in {list:?}"
+        );
+    });
+
+    cx.update(|_, cx| super::thinking_view::set_test_shown(false, cx));
+    cx.run_until_parked();
+    assert_eq!(find_cursor(&view, cx), (None, 0), "hidden, it isn't found");
+    cx.update(|_, cx| super::thinking_view::set_test_shown(true, cx));
+    cx.run_until_parked();
+    assert_eq!(find_cursor(&view, cx), (Some(0), 1));
+}
+
 /// Esc in the bar closes it, not the turn; reopening selects the last query.
 #[gpui::test]
 fn escape_in_the_find_bar_closes_it_and_not_the_turn(cx: &mut TestAppContext) {
