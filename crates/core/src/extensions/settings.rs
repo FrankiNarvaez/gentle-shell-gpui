@@ -546,6 +546,10 @@ mod tests {
                 json!({ "id": "c", "type": "choice", "title": "C", "choices": [9_007_199_254_740_992.0, past], "default": 9_007_199_254_740_992.0 }),
                 format!("settings[0].choices[1]: {exact}"),
             ),
+            (
+                json!({ "id": "c", "type": "choice", "title": "C", "choices": [9_007_199_254_740_992.0], "default": past }),
+                format!("settings[0].default: {exact}"),
+            ),
         ];
         for (value, error) in cases {
             assert_eq!(decl(value.clone()), Err(vec![error]), "{value}");
