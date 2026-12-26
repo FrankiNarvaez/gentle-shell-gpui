@@ -45,7 +45,18 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
    open ~/Applications/"Gentle Shell.app"
    ```
 
-A build from source never updates itself. To update it, quit the app and stop its server with the build you have (`./target/release/gentle-shell-server stop`): the app replaces a running server only when it is older, and on Windows a running executable can't be overwritten. Then `git pull`, run `cargo build --release` again and start the app.
+A build from source never updates itself. To update it:
+
+1. Finish or save what runs in the app's server. Stopping it ends every agent and terminal it runs, including those left running after the app closed. Agent conversations can be restored; terminals can't.
+2. Quit the app and stop its server with the build you have: the app replaces a running server only when it is older, and on Windows a running executable can't be overwritten.
+
+   - macOS and Linux: `./target/release/gentle-shell-server stop`
+   - Windows (PowerShell or cmd): `.\target\release\gentle-shell-server stop`
+
+   If you build into another folder (`CARGO_TARGET_DIR`, or `target-dir` in Cargo's configuration), the program is in that folder's `release` instead of `target/release`.
+3. Run `git pull`, then `cargo build --release` again.
+4. Only if you set the server up with `gentle-shell-server install`: run `install` again with the new build and the same options, such as `./target/release/gentle-shell-server install --tailnet`. A server stopped by hand isn't started again until you next sign in or restart, and the one the app starts in its place doesn't get those options.
+5. Start the app.
 
 ## Options
 
