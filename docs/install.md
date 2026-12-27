@@ -55,7 +55,12 @@ A build from source never updates itself. To update it:
 
    If you build into another folder (`CARGO_TARGET_DIR`, or `target-dir` in Cargo's configuration), the program is in that folder's `release` instead of `target/release`.
 3. Run `git pull`, then `cargo build --release` again.
-4. Only if you set the server up with `gentle-shell-server install`: run `install` again with the new build and the same options, such as `./target/release/gentle-shell-server install --tailnet`. A server stopped by hand isn't started again until you next sign in or restart, and the one the app starts in its place doesn't get those options.
+4. Only if you set the server up with `gentle-shell-server install`: run `install` again with the new build and the same options, such as `--tailnet`:
+
+   - macOS and Linux: `./target/release/gentle-shell-server install --tailnet`
+   - Windows (PowerShell or cmd): `.\target\release\gentle-shell-server install --tailnet`
+
+   A server stopped by hand isn't started again until you next sign in or restart, and the one the app starts in its place doesn't get those options.
 5. Start the app.
 
 ## Options
