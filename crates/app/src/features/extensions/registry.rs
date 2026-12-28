@@ -145,8 +145,7 @@ pub struct PaletteCommand {
 }
 
 /// The app's extensions. Views observe the entity (`cx.observe`): it
-/// notifies whenever [`Registry::list`] may have changed, and
-/// [`Registry::version`] counts those changes.
+/// notifies whenever [`Registry::list`] may have changed.
 pub struct Registry {
     dirs: Dirs,
     app_start: Instant,
@@ -182,7 +181,6 @@ pub struct Registry {
     /// Where the next round of taking outputs starts.
     cursor: usize,
     scan: u64,
-    version: u64,
     wake: Sender<()>,
     ended_tx: Sender<String>,
     ended: Receiver<String>,
@@ -258,7 +256,6 @@ impl Registry {
             host: None,
             cursor: 0,
             scan: 0,
-            version: 0,
             wake,
             ended_tx,
             ended,
@@ -276,12 +273,6 @@ impl Registry {
     /// created at the first scan when missing.
     pub fn extensions_dir(&self) -> PathBuf {
         self.dirs.packages.clone()
-    }
-
-    /// Counts the changes the entity notified: a view can tell whether
-    /// [`Self::list`] may differ from what it drew.
-    pub fn version(&self) -> u64 {
-        self.version
     }
 
     /// Every package found, by folder name, with its state, its texts in
@@ -604,7 +595,6 @@ impl Registry {
     // ── Internals ────────────────────────────────────────────────────────
 
     fn changed(&mut self, cx: &mut Context<Self>) {
-        self.version += 1;
         cx.notify();
     }
 
