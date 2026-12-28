@@ -560,12 +560,13 @@ fn nothing_notifies_while_nothing_changes(cx: &mut TestAppContext) {
         Some(PackageState::OverLimit)
     );
 
-    let version = |cx: &mut VisualTestContext| cx.update(|_, cx| registry.read(cx).version());
-    let before = version(cx);
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = changes.clone();
+    let _watch = cx.update(|_, cx| cx.observe(&registry, move |_, _| seen.set(seen.get() + 1)));
     for _ in 0..5 {
         settle(cx);
     }
-    assert_eq!(version(cx), before);
+    assert_eq!(changes.get(), 0);
     drop(held);
     end_all(&registry, cx);
 }
