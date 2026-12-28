@@ -668,6 +668,44 @@ fn a_package_that_cannot_be_moved_aside_is_deleted_in_place_once_its_thread_ends
     });
 }
 
+/// When a removed package couldn't be moved aside, one put in its place and
+/// enabled before the old thread ends is the person's: it isn't deleted for
+/// that removal, and starts without the removed one's storage.
+#[gpui::test]
+fn a_package_enabled_again_after_it_could_not_be_moved_aside_is_kept(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-remove-in-place-readd");
+    let root = scratch.path();
+    let package = install(root, "gone", &manifest("gone", ""), "gentle.log('old');");
+    let data = root.join("user-extension-data").join("gone");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("storage.json"), r#"{"n":1}"#).unwrap();
+    // A file where the removal area goes: nothing can be moved into it.
+    std::fs::write(root.join("user-extension-data").join(".removed"), "").unwrap();
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "gone", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "gone", cx);
+
+    let held = hold(&data);
+    let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("gone", cx)));
+    assert_eq!(removed, Ok(()));
+    let code = "gentle.log('n ' + JSON.stringify(gentle.storage.get('n') ?? null));";
+    install(root, "gone", &manifest("gone", ""), code);
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("gone", cx)));
+    wait(cx, "enabled", |_| {
+        saved(root, "gone")["enabled"] == json!(true)
+    });
+
+    drop(held);
+    logged(&registry, "gone", "n null", cx);
+    // A deletion would run on the app's tasks, which `draw` runs.
+    draw(cx);
+    assert_eq!(
+        std::fs::read_to_string(package.join("main.js")).unwrap(),
+        code
+    );
+    end_all(&registry, cx);
+}
+
 /// What an earlier run moved aside to delete and didn't finish deleting is
 /// deleted at start; the extensions' storage stays.
 #[gpui::test]

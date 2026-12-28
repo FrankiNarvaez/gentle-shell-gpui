@@ -95,7 +95,8 @@ struct AfterEnd {
     /// ends, is deleted then, before any start.
     data: Option<PathBuf>,
     /// Its package folder, when removing couldn't move it out of the
-    /// extensions folder: deleted where it is once the thread ends.
+    /// extensions folder: deleted where it is once the thread ends, unless
+    /// the person enables that id before.
     package: Option<PathBuf>,
     /// It was enabled again: a fresh runtime.
     start: Option<(Manifest, String)>,
@@ -402,6 +403,11 @@ impl Registry {
     pub fn enable(&mut self, id: &str, cx: &mut Context<Self>) {
         if !is_valid_id(id) {
             return;
+        }
+        // What is in its folder now is what the person wants: a removal that
+        // couldn't move it aside no longer deletes it.
+        if let Some(after) = self.after_end.get_mut(id) {
+            after.package = None;
         }
         let (dir, folder) = (self.dirs.packages.clone(), id.to_string());
         cx.spawn(async move |this, cx| {
