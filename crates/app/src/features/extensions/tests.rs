@@ -918,10 +918,26 @@ fn burst_disable_enable_at_the_limit(cx: &mut TestAppContext) {
     assert!(!data.join("ext-17").exists());
     assert_eq!(live(&registry, cx), 16);
 
+    // Shown as not stopped until each held thread ends and its fresh
+    // runtime starts.
+    cx.executor().advance_clock(STOP_WAIT);
+    wait(cx, "the 16 not stopped", |cx| {
+        ids[..16]
+            .iter()
+            .all(|id| state(&registry, id, cx) == Some(PackageState::NotStopped))
+    });
     drop(held);
     wait(cx, "the 16 running again", |cx| {
         running(&registry, &ids[..16], cx) && live(&registry, cx) == 16
     });
+    // Ended before the scratch folder goes: a thread saves its storage as
+    // it ends, which would make the folder again.
+    cx.update(|_, cx| {
+        registry.update(cx, |r, cx| {
+            r.stop_all(cx);
+        })
+    });
+    wait(cx, "their threads ended", |cx| live(&registry, cx) == 0);
 }
 
 /// Turning an extension whose thread doesn't end off and on, and reloading,
