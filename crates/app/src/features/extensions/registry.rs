@@ -33,6 +33,11 @@ use crate::shared::{language, themes};
 /// The most outputs the pump applies per wake, across every extension.
 pub const OUTPUTS_PER_WAKE: usize = 32;
 
+/// What the name of a pending storage deletion ends with, after the
+/// extension's id ([`Dirs::pending`]). A folder moved aside ends with a
+/// number.
+const PENDING: &str = ".pending";
+
 /// Where the extensions' files live, under the app's data folder.
 pub(super) struct Dirs {
     /// `<app data>/user-extensions`: the packages, the person's.
@@ -40,7 +45,8 @@ pub(super) struct Dirs {
     /// `<app data>/user-extension-data`: each extension's storage.
     pub data: PathBuf,
     /// `<app data>/user-extension-data/.removed`: removed folders, moved
-    /// here to be deleted (no extension id starts with `.`). Emptied at
+    /// here to be deleted (no extension id starts with `.`), and the
+    /// storage deletions still pending ([`Dirs::pending`]). Emptied at
     /// start.
     pub removed: PathBuf,
     /// The app's `settings.json`.
@@ -56,6 +62,13 @@ impl Dirs {
             data,
             settings: root.join("settings.json"),
         }
+    }
+
+    /// The empty file that says extension `id`'s storage is still to be
+    /// deleted: there from a removal that must wait until the storage is
+    /// gone, so the next start finishes what this run didn't.
+    fn pending(&self, id: &str) -> PathBuf {
+        self.removed.join(format!("{id}{PENDING}"))
     }
 }
 
@@ -93,7 +106,7 @@ struct Stopping {
 struct AfterEnd {
     /// It was removed: its data folder, which the thread saves into as it
     /// ends, is deleted then, before any start.
-    data: Option<PathBuf>,
+    data: bool,
     /// Its package folder, when removing couldn't move it out of the
     /// extensions folder: deleted where it is once the thread ends, unless
     /// the person enables that id before.
@@ -237,12 +250,26 @@ impl Registry {
         let saved = themes::read_key(&dirs.settings, saved::KEY)
             .map(|value| saved::from_json(&value))
             .unwrap_or_default();
-        // What an earlier run moved aside and didn't finish deleting.
-        let removed = dirs.removed.clone();
+        // What an earlier run didn't finish deleting, listed before this one
+        // adds anything: storage deletions still pending (a name that isn't
+        // an id's is ignored), and what it had moved aside.
+        let (mut pending, mut aside) = (Vec::new(), Vec::new());
+        for entry in std::fs::read_dir(&dirs.removed)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match name.strip_suffix(PENDING) {
+                Some(id) if is_valid_id(id) => pending.push(id.to_string()),
+                Some(_) => {}
+                None => aside.push(entry.path()),
+            }
+        }
         cx.background_executor()
             .spawn(async move {
-                for entry in std::fs::read_dir(&removed).into_iter().flatten().flatten() {
-                    delete_now(&entry.path());
+                for dir in aside {
+                    delete_now(&dir);
                 }
             })
             .detach();
@@ -319,6 +346,10 @@ impl Registry {
             _pump: pump,
             _language: language,
         };
+        // Before anything can start, so none runs with that storage.
+        for id in pending {
+            this.delete_data(&id, cx);
+        }
         this.reload(cx);
         this
     }
@@ -457,7 +488,7 @@ impl Registry {
             ));
         }
         let package = self.dirs.packages.join(folder);
-        let data = is_valid_id(folder).then(|| self.dirs.data.join(folder));
+        let data = is_valid_id(folder);
         self.refused = None;
         self.stop(folder, cx);
         if self.saved.remove(folder).is_some() {
@@ -471,9 +502,12 @@ impl Registry {
             after.start = None;
             after.data = data;
             after.package = after.package.take().or(package);
+            if data {
+                self.mark_pending(folder);
+            }
         } else {
-            if let Some(data) = data {
-                self.delete_data(data, cx);
+            if data {
+                self.delete_data(folder, cx);
             }
             delete(package, cx);
         }
@@ -866,12 +900,29 @@ impl Registry {
         }
     }
 
-    /// Deletes a removed extension's data folder: moved aside at once, or,
+    /// Deletes removed extension `id`'s data folder: moved aside at once, or,
     /// when it can't be, deleted where it is before anything else runs, so
-    /// a start that follows never sees it.
-    fn delete_data(&mut self, data: PathBuf, cx: &mut App) {
-        if let Err(data) = self.discard(data, cx) {
-            delete_now(&data);
+    /// a start that follows never sees it. Once it is gone the deletion is
+    /// no longer pending.
+    fn delete_data(&mut self, id: &str, cx: &mut App) {
+        let gone = match self.discard(self.dirs.data.join(id), cx) {
+            Ok(()) => true,
+            Err(data) => delete_now(&data),
+        };
+        if gone {
+            clear_pending(&self.dirs.pending(id));
+        }
+    }
+
+    /// Records on disk that `id`'s storage is still to be deleted. When it
+    /// can't be (logged), the deletion is lost if the app ends first.
+    fn mark_pending(&self, id: &str) {
+        if let Err(err) = std::fs::create_dir_all(&self.dirs.removed)
+            .and_then(|()| std::fs::write(self.dirs.pending(id), ""))
+        {
+            eprintln!(
+                "gentle-shell-gpui: could not record that {id}'s storage is to be deleted: {err}"
+            );
         }
     }
 
@@ -965,6 +1016,9 @@ impl Registry {
             self.after_end.entry(id).or_default().start = Some((manifest, code));
             return;
         }
+        // A deletion that failed is given up here: at the next start it would
+        // take what this runtime stores.
+        clear_pending(&self.dirs.pending(&id));
         let (wake, woken) = async_channel::bounded(1);
         let ext = Extension::start(Start {
             manifest,
@@ -1092,8 +1146,8 @@ impl Registry {
                 self.changed(cx);
             }
             if let Some(after) = self.after_end.remove(&id) {
-                if let Some(data) = after.data {
-                    self.delete_data(data, cx);
+                if after.data {
+                    self.delete_data(&id, cx);
                 }
                 delete(after.package, cx);
                 if let Some((manifest, code)) = after.start {
@@ -1251,7 +1305,8 @@ impl Registry {
 
     /// Stops every extension: their threads save storage and end. For quit.
     /// A start waiting for a thread to end is dropped, so none begins that
-    /// quit doesn't wait for; deletions waiting still run.
+    /// quit doesn't wait for. A storage deletion that waits runs if its thread
+    /// ends before the app does, else at the next start.
     pub(super) fn stop_all(&mut self, cx: &mut Context<Self>) -> (usize, Receiver<String>) {
         for after in self.after_end.values_mut() {
             after.start = None;
@@ -1268,20 +1323,37 @@ impl Registry {
 fn delete(dir: Option<PathBuf>, cx: &mut App) {
     if let Some(dir) = dir {
         cx.background_executor()
-            .spawn(async move { delete_now(&dir) })
+            .spawn(async move {
+                delete_now(&dir);
+            })
             .detach();
     }
 }
 
 /// Deletes folder `dir` (a link, not what it points to); one that isn't
-/// there is fine.
-fn delete_now(dir: &Path) {
+/// there is fine. Whether it is gone.
+fn delete_now(dir: &Path) -> bool {
     if let Err(err) = std::fs::remove_dir_all(dir)
         && err.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!(
             "gentle-shell-gpui: could not delete {}: {err}",
             dir.display()
+        );
+        return false;
+    }
+    true
+}
+
+/// Deletes the pending deletion `file` ([`Dirs::pending`]), when there is
+/// one.
+fn clear_pending(file: &Path) {
+    if std::fs::symlink_metadata(file).is_ok()
+        && let Err(err) = std::fs::remove_file(file)
+    {
+        eprintln!(
+            "gentle-shell-gpui: could not delete {}: {err}",
+            file.display()
         );
     }
 }

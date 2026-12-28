@@ -522,7 +522,8 @@ fn disabling_while_a_start_waits_for_a_stuck_thread_cancels_the_start(cx: &mut T
 
 /// Removing an extension whose thread doesn't end takes its package out of
 /// the extensions folder at once (not listed again) and keeps its storage
-/// while the thread lives; the storage is deleted once it ends.
+/// while the thread lives; the storage is deleted once it ends. The pending
+/// deletion is on disk meanwhile.
 #[gpui::test]
 fn removing_a_thread_that_does_not_stop_keeps_its_storage_while_it_lives(cx: &mut TestAppContext) {
     let scratch = Scratch::new("host-not-stopped-remove");
@@ -536,6 +537,7 @@ fn removing_a_thread_that_does_not_stop_keeps_its_storage_while_it_lives(cx: &mu
     let data = root.join("user-extension-data").join("gone");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("storage.json"), r#"{"n":0}"#).unwrap();
+    let pending = root.join("user-extension-data/.removed/gone.pending");
     let (registry, cx) = setup(cx, root);
     wait_state(&registry, "gone", "found", cx, |s| *s == PackageState::Off);
     enable(&registry, "gone", cx);
@@ -554,11 +556,13 @@ fn removing_a_thread_that_does_not_stop_keeps_its_storage_while_it_lives(cx: &mu
     assert!(view(&registry, "gone", cx).is_none());
     assert_eq!(live(&registry, cx), 1);
     assert!(data.join("storage.json").exists());
+    assert!(pending.exists(), "the pending deletion isn't on disk");
 
     drop(held);
     wait(cx, "both folders deleted", |_| {
         !package.exists() && !data.exists()
     });
+    assert!(!pending.exists());
 }
 
 /// A package added again under the name of one removed while its thread
@@ -721,6 +725,81 @@ fn leftovers_of_removing_are_deleted_at_start(cx: &mut TestAppContext) {
     let (_registry, cx) = setup(cx, root);
     wait(cx, "the leftover deleted", |_| !leftover.exists());
     assert!(data.join("keep").join("storage.json").exists());
+}
+
+/// The app ends while a removed extension's thread is stuck: the next start
+/// deletes its storage before anything runs, so a package added again under
+/// that id starts empty, and what it then stores stays.
+#[gpui::test]
+fn a_storage_deletion_pending_when_the_app_ends_is_done_at_the_next_start(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-quit-pending-deletion");
+    let root = scratch.path();
+    install(root, "gone", &manifest("gone", ""), "gentle.log('old');");
+    let data = root.join("user-extension-data").join("gone");
+    let pending = root.join("user-extension-data/.removed/gone.pending");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("storage.json"), r#"{"n":1}"#).unwrap();
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "gone", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "gone", cx);
+
+    let held = hold(&data);
+    let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("gone", cx)));
+    assert_eq!(removed, Ok(()));
+    let code = "
+        gentle.log('n ' + JSON.stringify(gentle.storage.get('n') ?? null));
+        gentle.storage.set('fresh', 1);";
+    install(root, "gone", &manifest("gone", ""), code);
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("gone", cx)));
+    wait(cx, "enabled", |_| {
+        saved(root, "gone")["enabled"] == json!(true)
+    });
+    cx.update(|_, cx| {
+        registry.update(cx, |r, cx| {
+            r.stop_all(cx);
+        })
+    });
+    assert!(data.join("storage.json").exists());
+
+    // The next run over the same folders. The first one's thread stays held,
+    // so that run does nothing more.
+    let next = cx.update(|_, cx| {
+        super::init_at(root, Instant::now(), cx);
+        super::registry(cx).expect("initialized")
+    });
+    logged(&next, "gone", "n null", cx);
+    assert!(!pending.exists());
+    wait(cx, "its new storage saved", |_| {
+        std::fs::read_to_string(data.join("storage.json")).is_ok_and(|t| t == r#"{"fresh":1}"#)
+    });
+    drop(held);
+    end_all(&next, cx);
+}
+
+/// A pending deletion whose name isn't an extension id deletes nothing.
+#[gpui::test]
+fn a_pending_deletion_with_an_invalid_id_deletes_nothing(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-pending-invalid");
+    let root = scratch.path();
+    let data = root.join("user-extension-data");
+    let removed = data.join(".removed");
+    std::fs::create_dir_all(removed.join("old-1")).unwrap();
+    for id in ["", ".", "..", "Keep", "a--b"] {
+        std::fs::write(removed.join(format!("{id}.pending")), "").unwrap();
+    }
+    for id in ["Keep", "a--b"] {
+        std::fs::create_dir_all(data.join(id)).unwrap();
+        std::fs::write(data.join(id).join("storage.json"), "{}").unwrap();
+    }
+    let package = install(root, "other", &manifest("other", ""), "");
+    let (_registry, cx) = setup(cx, root);
+    wait(cx, "the leftover deleted", |_| {
+        !removed.join("old-1").exists()
+    });
+    for id in ["Keep", "a--b"] {
+        assert!(data.join(id).join("storage.json").exists(), "{id}");
+    }
+    assert!(package.join("main.js").exists());
 }
 
 /// Packages `ext-01`, `ext-02`… in data folder `root`: each logs `started`
