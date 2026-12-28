@@ -9,8 +9,9 @@ use std::time::Duration;
 /// restarts.
 pub const STOP_WAIT: Duration = Duration::from_secs(5);
 
-/// The most extensions active at once: running, about to start, or not
-/// stopped (ADR 0005: the aggregate is bounded first by this).
+/// The most extensions active at once: running, about to start, or with a
+/// thread that hasn't ended since it was stopped (ADR 0005: the aggregate
+/// is bounded first by this).
 pub const ACTIVE_MAX: usize = 16;
 
 /// Whether one more extension may become active while `active` are.

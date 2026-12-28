@@ -68,11 +68,14 @@ struct Valid {
 struct Running {
     id: String,
     ext: Extension,
+    /// Closes once its thread has ended: every sender is the thread's.
+    thread: Receiver<()>,
 }
 
 /// A stopped extension whose thread hasn't ended.
 struct Stopping {
     ext: Extension,
+    thread: Receiver<()>,
     /// Which stop it was, so a later stop's wait isn't cut short.
     serial: u64,
     /// Its thread didn't end within [`STOP_WAIT`].
@@ -389,13 +392,17 @@ impl Registry {
     }
 
     /// Turns extension `id` off: its runtime stops, its notices and overlay
-    /// go, and it stays off (without a reason) until enabled again.
+    /// go, and it stays off (without a reason) until enabled again. A start
+    /// waiting for its previous thread to end is dropped.
     pub fn disable(&mut self, id: &str, cx: &mut Context<Self>) {
         self.refused = None;
         if let Some(entry) = self.saved.get_mut(id) {
             entry.enabled = false;
             entry.disabled = None;
             self.persist();
+        }
+        if self.starting(id) {
+            self.after_end.remove(id);
         }
         self.stop(id, cx);
         self.changed(cx);
@@ -745,17 +752,16 @@ impl Registry {
         for id in stale {
             self.stop(&id, cx);
         }
-        let (waiting, mut start): (Vec<Manifest>, Vec<Manifest>) = self
+        let active = self.active();
+        // Those already active (waiting to start, or with a thread that
+        // hasn't ended) keep their place; the rest share what is left.
+        let (mut start, waiting): (Vec<Manifest>, Vec<Manifest>) = self
             .packages
             .iter()
             .filter(|p| self.running(&p.folder).is_none())
             .filter_map(|p| self.consented(&p.folder).cloned())
-            .partition(|m| !self.starting(&m.id));
-        // Those already waiting to start are counted as active.
-        let room = to_start(
-            self.active().len(),
-            waiting.iter().map(|m| m.id.clone()).collect(),
-        );
+            .partition(|m| active.contains(m.id.as_str()));
+        let room = to_start(active.len(), waiting.iter().map(|m| m.id.clone()).collect());
         start.extend(waiting.into_iter().filter(|m| room.contains(&m.id)));
         for manifest in start {
             if let Some(code) = code.remove(&manifest.id) {
@@ -786,24 +792,19 @@ impl Registry {
         matches!(self.after_end.get(id), Some(AfterEnd::Start(..)))
     }
 
-    /// The extensions that count toward `ACTIVE_MAX`: running, waiting to
-    /// start, or not stopped.
+    /// The extensions that count toward `ACTIVE_MAX`, each once: every one
+    /// whose thread hasn't ended (running, stopping within [`STOP_WAIT`],
+    /// or not stopped) and every one waiting to start.
     fn active(&self) -> HashSet<&str> {
         let starting = self
             .after_end
             .iter()
             .filter(|(_, after)| matches!(after, AfterEnd::Start(..)))
             .map(|(id, _)| id.as_str());
-        let not_stopped = self
-            .stopping
+        self.alive
             .iter()
-            .filter(|(_, s)| s.overdue)
-            .map(|(id, _)| id.as_str());
-        self.running
-            .iter()
-            .map(|r| r.id.as_str())
+            .map(String::as_str)
             .chain(starting)
-            .chain(not_stopped)
             .collect()
     }
 
@@ -893,6 +894,7 @@ impl Registry {
         });
         // Its pings reach the pump; its channel closing means its thread
         // ended (storage saved), which a new start or a removal waits for.
+        let thread = woken.clone();
         let (pump, ended, name) = (self.wake.clone(), self.ended_tx.clone(), id.clone());
         cx.background_executor()
             .spawn(async move {
@@ -907,7 +909,7 @@ impl Registry {
         self.last_logs.remove(&id);
         self.canvases.remove(&id);
         self.slow_paints.remove(&id);
-        self.running.push(Running { id, ext });
+        self.running.push(Running { id, ext, thread });
     }
 
     /// Stops extension `id`'s runtime (its thread ends by itself) and drops
@@ -932,6 +934,7 @@ impl Registry {
                 running.id,
                 Stopping {
                     ext: running.ext,
+                    thread: running.thread,
                     serial,
                     overdue: false,
                 },
@@ -954,12 +957,13 @@ impl Registry {
 
     /// [`STOP_WAIT`] passed since stop `serial` of extension `id`: if that
     /// thread is still alive it shows as not stopped, with a line in its log.
-    /// What waits for it (a start, deleting its files) still waits.
+    /// What waits for it (a start, deleting its files) still waits. A thread
+    /// that has ended, even if the pump hasn't heard yet, is never marked.
     fn not_stopped(&mut self, id: &str, serial: u64, cx: &mut Context<Self>) {
         let Some(stopping) = self
             .stopping
             .get_mut(id)
-            .filter(|s| s.serial == serial && !s.overdue)
+            .filter(|s| s.serial == serial && !s.overdue && !s.thread.is_closed())
         else {
             return;
         };
@@ -1154,6 +1158,12 @@ impl Registry {
         }
     }
 
+    /// How many extensions' threads haven't ended (as far as the pump knows).
+    #[cfg(test)]
+    pub(super) fn live_threads(&self) -> usize {
+        self.alive.len()
+    }
+
     /// Stops every extension: their threads save storage and end. For quit.
     pub(super) fn stop_all(&mut self, cx: &mut Context<Self>) -> (usize, Receiver<String>) {
         let ids: Vec<String> = self.running.iter().map(|r| r.id.clone()).collect();
@@ -1180,4 +1190,70 @@ fn delete(package: PathBuf, data: Option<PathBuf>, cx: &mut App) {
             }
         })
         .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use gpui_kit::TestAppContext;
+
+    use super::super::testing::{Scratch, enable_in_settings, hold, init, install};
+    use super::PackageState;
+
+    /// A thread that ended just before its stop wait ran out, with nothing
+    /// in between to take the message that it ended, never shows as not
+    /// stopped nor logs that it didn't stop.
+    #[gpui::test]
+    fn a_thread_that_ended_before_the_wait_ran_out_is_not_shown_as_not_stopped(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("registry-ended-undrained");
+        let root = scratch.path();
+        let manifest = r#"{ "api": 0, "id": "quick", "name": "Quick", "version": "1.0.0" }"#;
+        install(root, "quick", manifest, "gentle.log('started');");
+        enable_in_settings(root, &["quick"]);
+        let registry = init(cx, root);
+        let view = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                registry
+                    .read(cx)
+                    .list(cx)
+                    .into_iter()
+                    .find(|p| p.id == "quick")
+            })
+        };
+        let started = Instant::now();
+        while !view(cx).is_some_and(|p| p.state == PackageState::Running) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never ran");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let held = hold(&root.join("user-extension-data").join("quick"));
+        registry.update(cx, |r, cx| r.disable("quick", cx));
+        drop(held);
+        // Nothing runs the app's tasks here: the thread ends, and the
+        // message that says so waits.
+        let started = Instant::now();
+        while !cx.read(|cx| registry.read(cx).stopping["quick"].thread.is_closed()) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        registry.update(cx, |r, cx| {
+            let serial = r.stopping["quick"].serial;
+            r.not_stopped("quick", serial, cx);
+        });
+        let quick = view(cx).unwrap();
+        assert_eq!(quick.state, PackageState::Off);
+        assert!(
+            !quick.logs.iter().any(|l| l.contains("did not stop")),
+            "{:?}",
+            quick.logs
+        );
+
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| registry.read(cx).live_threads()), 0);
+        assert_eq!(view(cx).unwrap().state, PackageState::Off);
+    }
 }

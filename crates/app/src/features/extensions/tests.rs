@@ -234,11 +234,11 @@ fn a_package_changed_after_enabling_does_not_run(cx: &mut TestAppContext) {
 
     std::fs::write(dir.join("main.js"), "gentle.log('v2');").unwrap();
     cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
+    // The scan applied: had it started the new files, it would show as
+    // running.
     wait_state(&registry, "probe", "changed", cx, |s| {
         *s == PackageState::Changed
     });
-    std::thread::sleep(200 * MS);
-    draw(cx);
     let logs = view(&registry, "probe", cx).unwrap().logs;
     assert!(!logs.iter().any(|l| l.contains("v2")), "{logs:?}");
     assert_eq!(saved(root, "probe")["enabled"], json!(true));
@@ -278,6 +278,7 @@ fn main_spelled_differently_does_not_run(cx: &mut TestAppContext) {
     wait_state(&registry, "probe", "found", cx, |_| true);
     let found = state(&registry, "probe", cx).unwrap();
     assert!(matches!(found, PackageState::Rejected(_)), "{found:?}");
+    assert_eq!(live(&registry, cx), 0);
     assert!(view(&registry, "probe", cx).unwrap().logs.is_empty());
 }
 
@@ -384,10 +385,9 @@ fn remove_deletes_both_folders_and_refuses_other_paths(cx: &mut TestAppContext) 
     assert!(outside.exists());
 }
 
-/// How many extensions' threads haven't ended: stops every running one
-/// first, as quitting does.
-fn alive(registry: &Entity<Registry>, cx: &mut VisualTestContext) -> usize {
-    cx.update(|_, cx| registry.update(cx, |r, cx| r.stop_all(cx).0))
+/// How many extensions' threads haven't ended.
+fn live(registry: &Entity<Registry>, cx: &mut VisualTestContext) -> usize {
+    cx.update(|_, cx| registry.read(cx).live_threads())
 }
 
 const NOT_STOPPED_LINE: &str = "its thread did not stop within 5 s";
@@ -425,12 +425,11 @@ fn a_thread_that_does_not_stop_in_time_shows_as_not_stopped(cx: &mut TestAppCont
     logged(&registry, "stuck", NOT_STOPPED_LINE, cx);
 
     // Enabling it again keeps waiting for its thread, shown as not stopped.
+    // A start would happen as it is saved, or when the held thread ends.
     cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("stuck", cx)));
     wait(cx, "enabled again", |_| {
         saved(root, "stuck")["enabled"] == json!(true)
     });
-    std::thread::sleep(200 * MS);
-    draw(cx);
     assert_eq!(
         state(&registry, "stuck", cx),
         Some(PackageState::NotStopped)
@@ -452,7 +451,7 @@ fn a_thread_that_does_not_stop_in_time_shows_as_not_stopped(cx: &mut TestAppCont
 
     // A stop whose thread ends in time.
     cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("stuck", cx)));
-    wait(cx, "its thread ended", |cx| alive(&registry, cx) == 0);
+    wait(cx, "its thread ended", |cx| live(&registry, cx) == 0);
     cx.executor().advance_clock(STOP_WAIT);
     draw(cx);
     assert_eq!(state(&registry, "stuck", cx), Some(PackageState::Off));
@@ -460,6 +459,48 @@ fn a_thread_that_does_not_stop_in_time_shows_as_not_stopped(cx: &mut TestAppCont
     assert!(
         !logs.iter().any(|l| l.contains(NOT_STOPPED_LINE)),
         "{logs:?}"
+    );
+}
+
+/// Turning an extension off while its start waits for a thread that
+/// doesn't end cancels that start: once the thread ends it stays off.
+#[gpui::test]
+fn disabling_while_a_start_waits_for_a_stuck_thread_cancels_the_start(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-disable-pending-start");
+    let root = scratch.path();
+    install(
+        root,
+        "stuck",
+        &manifest("stuck", ""),
+        "gentle.log('started');",
+    );
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "stuck", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "stuck", cx);
+    let held = hold(&root.join("user-extension-data").join("stuck"));
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("stuck", cx)));
+    cx.executor().advance_clock(STOP_WAIT);
+    wait_state(&registry, "stuck", "not stopped", cx, |s| {
+        *s == PackageState::NotStopped
+    });
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("stuck", cx)));
+    wait(cx, "enabled again", |_| {
+        saved(root, "stuck")["enabled"] == json!(true)
+    });
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("stuck", cx)));
+    assert_eq!(saved(root, "stuck")["enabled"], json!(false));
+
+    drop(held);
+    wait_state(&registry, "stuck", "its thread ended", cx, |s| {
+        *s != PackageState::NotStopped
+    });
+    assert_eq!(state(&registry, "stuck", cx), Some(PackageState::Off));
+    assert_eq!(live(&registry, cx), 0);
+    assert_eq!(saved(root, "stuck")["enabled"], json!(false));
+    let logs = view(&registry, "stuck", cx).unwrap().logs;
+    assert!(
+        logs.iter().any(|l| l.contains(NOT_STOPPED_LINE)),
+        "the first thread's log, not a fresh one: {logs:?}"
     );
 }
 
@@ -487,8 +528,8 @@ fn removing_a_thread_that_does_not_stop_keeps_its_files_while_it_lives(cx: &mut 
     let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("gone", cx)));
     assert_eq!(removed, Ok(()));
     assert_eq!(saved(root, "gone"), Value::Null);
+    // A deletion would run on the app's tasks, which `draw` runs.
     cx.executor().advance_clock(STOP_WAIT);
-    std::thread::sleep(200 * MS);
     draw(cx);
     assert!(package.exists() && data.join("storage.json").exists());
     cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
@@ -540,8 +581,9 @@ fn at_start_the_first_16_by_id_run_and_the_rest_wait_for_room(cx: &mut TestAppCo
     });
     logged(&registry, "ext-16", "started", cx);
 
+    // The scan runs on the app's tasks, which `draw` runs; a start would
+    // show as running.
     cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
-    std::thread::sleep(200 * MS);
     draw(cx);
     assert_eq!(
         state(&registry, "ext-17", cx),
@@ -554,9 +596,93 @@ fn at_start_the_first_16_by_id_run_and_the_rest_wait_for_room(cx: &mut TestAppCo
     assert!(!root.join("user-extension-data").join("ext-17").exists());
 
     cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("ext-01", cx)));
+    wait(cx, "ext-01's thread ended", |cx| live(&registry, cx) == 15);
     enable(&registry, "ext-17", cx);
     logged(&registry, "ext-17", "started", cx);
     assert_eq!(saved(root, "ext-17")["enabled"], json!(true));
+}
+
+/// Threads still ending count toward the limit: with 16 turned off but
+/// their threads alive, enabling 16 others is refused and changes nothing
+/// about them; no more than 16 threads live.
+#[gpui::test]
+fn threads_still_ending_count_toward_the_limit(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-limit-ending");
+    let root = scratch.path();
+    let ids = install_many(root, 32);
+    let first: Vec<&str> = ids[..16].iter().map(String::as_str).collect();
+    enable_in_settings(root, &first);
+    let (registry, cx) = setup(cx, root);
+    wait(cx, "16 running", |cx| running(&registry, &ids[..16], cx));
+    let data = root.join("user-extension-data");
+    let held: Vec<_> = ids[..16].iter().map(|id| hold(&data.join(id))).collect();
+    for id in &ids[..16] {
+        cx.update(|_, cx| registry.update(cx, |r, cx| r.disable(id, cx)));
+    }
+    draw(cx);
+    assert_eq!(live(&registry, cx), 16);
+
+    for id in &ids[16..] {
+        cx.update(|_, cx| registry.update(cx, |r, cx| r.enable(id, cx)));
+        wait(cx, "refused", |cx| view(&registry, id, cx).unwrap().refused);
+        assert_eq!(state(&registry, id, cx), Some(PackageState::Off));
+        assert_eq!(saved(root, id), Value::Null);
+        assert!(!data.join(id).exists());
+    }
+    assert_eq!(live(&registry, cx), 16);
+
+    drop(held);
+    wait(cx, "their threads ended", |cx| live(&registry, cx) == 0);
+    enable(&registry, &ids[16], cx);
+}
+
+/// At a reload, an enabled extension whose thread hasn't ended keeps the
+/// slot that thread holds: it starts once the thread ends, and no other
+/// starts in its place.
+#[gpui::test]
+fn at_reload_one_whose_thread_has_not_ended_keeps_its_slot(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-limit-reload-own-slot");
+    let root = scratch.path();
+    let ids = install_many(root, 17);
+    let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+    enable_in_settings(root, &all);
+    let (registry, cx) = setup(cx, root);
+    wait(cx, "16 running and 1 over the limit", |cx| {
+        running(&registry, &ids[..16], cx)
+            && state(&registry, "ext-17", cx) == Some(PackageState::OverLimit)
+    });
+
+    let main = root.join("user-extensions/ext-02/main.js");
+    let code = std::fs::read_to_string(&main).unwrap();
+    let held = hold(&root.join("user-extension-data").join("ext-02"));
+    std::fs::write(&main, "gentle.log('changed');").unwrap();
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
+    wait_state(&registry, "ext-02", "changed", cx, |s| {
+        *s == PackageState::Changed
+    });
+    cx.executor().advance_clock(STOP_WAIT);
+    wait_state(&registry, "ext-02", "not stopped", cx, |s| {
+        *s == PackageState::NotStopped
+    });
+    std::fs::write(&main, code).unwrap();
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
+    draw(cx);
+    assert_eq!(
+        state(&registry, "ext-17", cx),
+        Some(PackageState::OverLimit)
+    );
+    assert_eq!(live(&registry, cx), 16);
+
+    drop(held);
+    wait_state(&registry, "ext-02", "a fresh runtime", cx, |s| {
+        *s == PackageState::Running
+    });
+    logged(&registry, "ext-02", "started", cx);
+    assert_eq!(
+        state(&registry, "ext-17", cx),
+        Some(PackageState::OverLimit)
+    );
+    assert_eq!(live(&registry, cx), 16);
 }
 
 /// With 16 active, enabling a 17th is refused and changes nothing about it:
@@ -578,9 +704,9 @@ fn enabling_a_17th_is_refused_and_changes_nothing(cx: &mut TestAppContext) {
             && state(&registry, "ext-17", cx) == Some(PackageState::Off)
     });
     let refused = |cx: &mut VisualTestContext| view(&registry, "ext-17", cx).unwrap().refused;
+    // Called once the refusal shows: enabling decides at once, and a start
+    // would show as running.
     let unchanged = |cx: &mut VisualTestContext| {
-        std::thread::sleep(200 * MS);
-        draw(cx);
         assert_eq!(state(&registry, "ext-17", cx), Some(PackageState::Off));
         assert_eq!(saved(root, "ext-17"), Value::Null);
         assert_eq!(
