@@ -122,6 +122,23 @@ impl Running {
         }
     }
 
+    /// The revision notice `id` titled `title` came with.
+    fn revision(&mut self, id: &str, title: &str) -> u64 {
+        let mut found = None;
+        self.until(title, 2000 * MS, |seen| {
+            found = seen.iter().find_map(|o| match o {
+                Output::Notice {
+                    id: i,
+                    revision,
+                    notice,
+                } if i == id && notice.title == title => Some(*revision),
+                _ => None,
+            });
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
     fn ended_within(&self, timeout: Duration) -> Duration {
         let started = Instant::now();
         while !self.wake.is_closed() {
@@ -381,7 +398,7 @@ fn notice_spam_stays_bounded_and_take_returns_what_it_asks() {
     let taken = run.ext.take(16);
     assert_eq!(taken.len(), 16);
     assert!(
-        matches!(&taken[0], Output::Notice { id, notice } if id == "n0" && notice.placement == Placement::Corner)
+        matches!(&taken[0], Output::Notice { id, notice, .. } if id == "n0" && notice.placement == Placement::Corner)
     );
     run.logged("dropped 9744 notices", 2000 * MS);
 }
@@ -691,12 +708,16 @@ fn events_settings_language_and_uptime_reach_the_extension() {
     );
     run.logged(r#"start {"every":20} en true"#, 2000 * MS);
     run.ext.send(Input::Command { id: "show".into() });
+    let revision = run.revision("hello", "Hi show");
     run.ext.send(Input::Action {
         notice: "hello".into(),
+        revision,
         action: "ok".into(),
     });
+    // The extension closed it meanwhile, but nothing replaced it.
     run.ext.send(Input::Dismissed {
         notice: "hello".into(),
+        revision,
     });
     let changed: Map<String, Value> = [("every".to_string(), json!(30))].into_iter().collect();
     run.ext.send(Input::Settings(changed));
@@ -710,7 +731,7 @@ fn events_settings_language_and_uptime_reach_the_extension() {
         run.logged(line, 2000 * MS);
     }
     run.until("notice", 2000 * MS, |seen| {
-        seen.iter().any(|o| matches!(o, Output::Notice { id, notice } if id == "hello" && notice.title == "Hi show"))
+        seen.iter().any(|o| matches!(o, Output::Notice { id, notice, .. } if id == "hello" && notice.title == "Hi show"))
             && seen.contains(&Output::CloseNotice { id: "hello".into() })
     });
 }
@@ -1015,4 +1036,106 @@ fn settings_that_arrive_during_a_settings_handler_apply_before_the_next_event() 
     run.set_n(2);
     drop(gate);
     assert_eq!(run.handled(), ["settings n=1", "settings n=2", "b n=2"]);
+}
+
+/// Publishes `n` and `m` at load and again on `replace`; logs its events.
+const REPLACES_NOTICES: &str = "
+    const both = title => ['n', 'm'].forEach(id => gentle.notify({ id, title }));
+    gentle.on('command', e => {
+        if (e.id === 'replace') both('new');
+        else if (e.id === 'fill') for (let i = 0; i < 256; i++) gentle.log('fill');
+        else gentle.log(e.id);
+    });
+    gentle.on('action', e => gentle.log('action ' + e.notice));
+    gentle.on('dismissed', e => gentle.log('dismissed ' + e.notice));
+    both('old');";
+
+/// Events for a notice that a command ahead of them in the queue replaces
+/// are dropped; those for the new one arrive.
+#[test]
+fn events_for_a_notice_replaced_before_they_run_are_dropped() {
+    let dir = Scratch::new("stale-events");
+    let mut run = start(REPLACES_NOTICES, dir.path());
+    let old_n = run.revision("n", "old");
+    let old_m = run.revision("m", "old");
+    let command = |id: &str| Input::Command { id: id.into() };
+    let action = |revision| Input::Action {
+        notice: "n".into(),
+        revision,
+        action: "ok".into(),
+    };
+    let gate = lock(&run.ext.shared.logs);
+    run.ext.send(command("gate"));
+    wait_for("gate taken", || run.ext.events.is_empty());
+    run.ext.send(command("replace"));
+    run.ext.send(action(old_n));
+    run.ext.send(Input::Dismissed {
+        notice: "m".into(),
+        revision: old_m,
+    });
+    run.ext.send(command("marker"));
+    drop(gate);
+    let new_n = run.revision("n", "new");
+    run.ext.send(action(new_n));
+    run.ext.send(command("end"));
+    run.logged("end", 2000 * MS);
+    assert_eq!(run.ext.logs(), ["gate", "marker", "action n", "end"]);
+}
+
+/// A replacement the app never got (no room in the output queue in time)
+/// leaves the notice on screen the current one: its events still arrive.
+#[test]
+fn a_replacement_that_is_never_delivered_keeps_the_shown_notices_events() {
+    let dir = Scratch::new("lost-replacement");
+    let mut run = start(REPLACES_NOTICES, dir.path());
+    let old_n = run.revision("n", "old");
+    run.revision("m", "old");
+    for id in ["fill", "replace"] {
+        run.ext.send(Input::Command { id: id.into() });
+    }
+    // Nothing is taken until the thread gives up on both replacements.
+    let started = Instant::now();
+    while !run
+        .ext
+        .logs()
+        .iter()
+        .any(|l| l.starts_with("dropped 2 outputs"))
+    {
+        assert!(started.elapsed() < OUTPUT_WAIT * 3, "{:?}", run.ext.logs());
+        std::thread::sleep(10 * MS);
+    }
+    run.ext.send(Input::Action {
+        notice: "n".into(),
+        revision: old_n,
+        action: "ok".into(),
+    });
+    run.ext.send(Input::Command { id: "end".into() });
+    run.logged("end", 2000 * MS);
+    assert!(
+        run.ext.logs().iter().any(|l| l == "action n"),
+        "{:?}",
+        run.ext.logs()
+    );
+}
+
+/// However many ids an extension uses, few are remembered, and forgetting one
+/// never drops the events of a notice still on screen.
+#[test]
+fn remembered_revisions_are_bounded_and_a_forgotten_notice_keeps_its_events() {
+    let mut revisions = Revisions::default();
+    let shown = revisions.next();
+    revisions.delivered("shown".into(), shown);
+    let old = revisions.next();
+    revisions.delivered("n".into(), old);
+    for i in 0..REVISIONS_MAX {
+        let revision = revisions.next();
+        revisions.delivered(format!("id-{i}"), revision);
+    }
+    let new = revisions.next();
+    revisions.delivered("n".into(), new);
+    assert_eq!(revisions.current.len(), REVISIONS_MAX);
+    assert!(!revisions.current.contains_key("shown"));
+    assert!(!revisions.replaced("shown", shown));
+    assert!(revisions.replaced("n", old));
+    assert!(!revisions.replaced("n", new));
 }

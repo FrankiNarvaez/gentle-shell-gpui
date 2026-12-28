@@ -17,7 +17,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +50,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(1);
 /// A failed save is tried again after [`SAVE_EVERY`], then twice as long
 /// each time up to this.
 const SAVE_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Notice ids whose current revision is remembered ([`Revisions`]).
+const REVISIONS_MAX: usize = 1024;
 /// While throttled, how often the thread looks again: [`CpuShare`]'s step.
 const THROTTLE_STEP: Duration = Duration::from_millis(100);
 
@@ -80,10 +82,16 @@ pub struct Start {
 pub enum Input {
     /// A manifest command chosen in the palette (`command` event).
     Command { id: String },
-    /// An action chosen on notice `notice` (`action` event).
-    Action { notice: String, action: String },
+    /// An action chosen on notice `notice` (`action` event). `revision` is
+    /// the one the notice acted on came with ([`Output::Notice`]).
+    Action {
+        notice: String,
+        revision: u64,
+        action: String,
+    },
     /// Notice `notice` was closed without an action (`dismissed` event).
-    Dismissed { notice: String },
+    /// `revision` is the one the closed notice came with.
+    Dismissed { notice: String, revision: u64 },
     /// New stored setting values (`gentle.settings` and the `settings` event).
     Settings(Map<String, Value>),
     /// The interface language changed (`gentle.language`, `language` event).
@@ -102,8 +110,14 @@ pub enum Input {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Output {
     /// Show (or replace) notice `id` under the core's notice policy.
+    ///
+    /// `revision` names this publication: it differs for every notice this
+    /// runtime sends, whatever its id. Keep it with the notice and send it
+    /// back in [`Input::Action`] and [`Input::Dismissed`]: an event whose
+    /// notice has been replaced since is dropped, however late it arrives.
     Notice {
         id: String,
+        revision: u64,
         notice: Notice,
     },
     CloseNotice {
@@ -294,23 +308,25 @@ impl Outbox {
 
     /// Hands `outputs` over, waiting (unbilled, on this thread) while the
     /// queue is full: up to [`OUTPUT_WAIT`] for room, then the rest are
-    /// dropped with a log line.
-    fn deliver(&self, outputs: Vec<Output>) {
+    /// dropped with a log line. Returns how many, from the first, were
+    /// handed over.
+    fn deliver(&self, outputs: Vec<Output>) -> usize {
         if outputs.is_empty() {
-            return;
+            return 0;
         }
+        let mut delivered = 0;
         let since = Instant::now();
         let mut outputs = VecDeque::from(outputs);
         while let Some(output) = outputs.pop_front() {
             match self.tx.try_send(output) {
-                Ok(()) => continue,
-                Err(TrySendError::Closed(_)) => return,
+                Ok(()) => delivered += 1,
+                Err(TrySendError::Closed(_)) => return delivered,
                 Err(TrySendError::Full(output)) => {
                     outputs.push_front(output);
                     self.ping();
                     let waited = since.elapsed();
                     if self.stopping() {
-                        return;
+                        return delivered;
                     }
                     if waited >= OUTPUT_WAIT {
                         lock(&self.shared.logs).push(&format!(
@@ -326,6 +342,7 @@ impl Outbox {
             }
         }
         self.ping();
+        delivered
     }
 
     /// The extension is off: what it queued is discarded, its frame is
@@ -352,6 +369,42 @@ fn run(start: Start, outbox: Outbox, events: Receiver<Input>) {
             .or_else(|| panic.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown panic".to_string());
         outbox.disable(DisableReason::Fatal(Fatal::Panic(message)));
+    }
+}
+
+/// The revision of the latest publication of each notice id that reached the
+/// output queue: an event naming an earlier one is for a notice since
+/// replaced.
+///
+/// Closing a notice changes nothing here, so an action chosen just before
+/// the extension closed it still arrives. An extension may publish any number
+/// of ids, so past [`REVISIONS_MAX`] the one published longest ago is
+/// forgotten, and events for a forgotten id pass: a notice still on screen
+/// never loses its events.
+#[derive(Default)]
+struct Revisions {
+    /// The last one given out.
+    last: u64,
+    current: HashMap<String, u64>,
+}
+
+impl Revisions {
+    fn next(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    fn delivered(&mut self, id: String, revision: u64) {
+        self.current.insert(id, revision);
+        if self.current.len() > REVISIONS_MAX
+            && let Some(&oldest) = self.current.values().min()
+        {
+            self.current.retain(|_, r| *r != oldest);
+        }
+    }
+
+    fn replaced(&self, id: &str, revision: u64) -> bool {
+        self.current.get(id).is_some_and(|r| *r != revision)
     }
 }
 
@@ -383,6 +436,7 @@ struct Worker<'a> {
     canvas: Canvas,
     overlay: Option<Overlay>,
     next_frame: Duration,
+    revisions: Revisions,
     /// The size a still frame was drawn at, while held still.
     still: Option<(f32, f32)>,
     /// It stopped for good.
@@ -451,6 +505,7 @@ impl<'a> Worker<'a> {
             canvas: Canvas::default(),
             overlay: None,
             next_frame: Duration::ZERO,
+            revisions: Revisions::default(),
             still: None,
             disabled: false,
         };
@@ -525,12 +580,20 @@ impl<'a> Worker<'a> {
             let Ok(event) = self.events.try_recv() else {
                 break;
             };
+            if let Input::Action {
+                notice, revision, ..
+            }
+            | Input::Dismissed { notice, revision } = &event
+                && self.revisions.replaced(notice, *revision)
+            {
+                continue;
+            }
             let (name, payload) = match event {
                 Input::Command { id } => ("command", json!({ "id": id })),
-                Input::Action { notice, action } => {
+                Input::Action { notice, action, .. } => {
                     ("action", json!({ "notice": notice, "action": action }))
                 }
-                Input::Dismissed { notice } => ("dismissed", json!({ "notice": notice })),
+                Input::Dismissed { notice, .. } => ("dismissed", json!({ "notice": notice })),
                 // State goes through `Latest`, never this queue.
                 Input::Settings(_) | Input::Language(_) | Input::Canvas { .. } => continue,
             };
@@ -742,9 +805,28 @@ impl<'a> Worker<'a> {
             .or_else(|| self.supervisor.record(at, budget, cost));
         match reason {
             Some(reason) => self.disable(reason),
-            None => self.outbox.deliver(outputs),
+            None => self.deliver(outputs),
         }
         cost
+    }
+
+    /// Hands `outputs` over. A notice counts as published only once it is
+    /// handed over: one that was dropped replaced nothing on screen.
+    fn deliver(&mut self, outputs: Vec<Output>) {
+        let notices: Vec<(usize, String, u64)> = outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, output)| match output {
+                Output::Notice { id, revision, .. } => Some((i, id.clone(), *revision)),
+                _ => None,
+            })
+            .collect();
+        let delivered = self.outbox.deliver(outputs);
+        for (i, id, revision) in notices {
+            if i < delivered {
+                self.revisions.delivered(id, revision);
+            }
+        }
     }
 
     /// Turns what the call queued into outputs.
@@ -758,7 +840,11 @@ impl<'a> Worker<'a> {
         };
         for op in effects {
             match op {
-                Op::Notify { id, notice } => outputs.push(Output::Notice { id, notice }),
+                Op::Notify { id, notice } => outputs.push(Output::Notice {
+                    id,
+                    revision: self.revisions.next(),
+                    notice,
+                }),
                 Op::CloseNotice(id) => outputs.push(Output::CloseNotice { id }),
                 Op::Overlay(ms) => {
                     let now = self.now();
