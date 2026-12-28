@@ -464,33 +464,54 @@ impl Registry {
 
     // ── Notices (the layer's cards) ──────────────────────────────────────
 
-    /// The person chose `action` on notice `key`.
-    pub(super) fn choose(&mut self, key: &NoticeKey, action: &str, cx: &mut Context<Self>) {
-        if let Some(closed) = self.notices.close(&key.extension, &key.id) {
-            self.shown.remove(key);
-            self.showing(closed.shown);
-            if let Some(running) = self.running(&key.extension) {
-                running.ext.send(Input::Action {
-                    notice: key.id.clone(),
-                    action: action.to_string(),
-                });
-            }
-            self.redraw(cx);
+    /// The person chose `action` on publication `revision` of notice `key`:
+    /// it closes, unless a later one took its place since the card was
+    /// drawn. The event names the one acted on, so the runtime drops it
+    /// when that one was replaced.
+    pub(super) fn choose(
+        &mut self,
+        key: &NoticeKey,
+        revision: u64,
+        action: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.notices.revision(key) else {
+            return;
+        };
+        if let Some(running) = self.running(&key.extension) {
+            running.ext.send(Input::Action {
+                notice: key.id.clone(),
+                revision,
+                action: action.to_string(),
+            });
+        }
+        if current == revision {
+            self.close(key, cx);
         }
     }
 
-    /// Notice `key` closed without an action: by the person or its timeout.
-    pub(super) fn dismiss(&mut self, key: &NoticeKey, cx: &mut Context<Self>) {
+    /// Publication `revision` of notice `key` closed without an action: by
+    /// the person or its timeout. Replaced ones as in [`Self::choose`].
+    pub(super) fn dismiss(&mut self, key: &NoticeKey, revision: u64, cx: &mut Context<Self>) {
+        let Some(current) = self.notices.revision(key) else {
+            return;
+        };
+        if let Some(running) = self.running(&key.extension) {
+            running.ext.send(Input::Dismissed {
+                notice: key.id.clone(),
+                revision,
+            });
+        }
+        if current == revision {
+            self.close(key, cx);
+        }
+    }
+
+    /// Takes notice `key` away; the next one waiting shows.
+    fn close(&mut self, key: &NoticeKey, cx: &mut Context<Self>) {
         if let Some(closed) = self.notices.close(&key.extension, &key.id) {
             self.shown.remove(key);
             self.showing(closed.shown);
-            if closed.was_visible
-                && let Some(running) = self.running(&key.extension)
-            {
-                running.ext.send(Input::Dismissed {
-                    notice: key.id.clone(),
-                });
-            }
             self.redraw(cx);
         }
     }
@@ -848,9 +869,10 @@ impl Registry {
             match output {
                 Output::Notice {
                     id: notice,
+                    revision,
                     notice: body,
                 } => {
-                    let shown = self.notices.post(&id, &notice, body);
+                    let shown = self.notices.post(&id, &notice, revision, body);
                     self.showing(shown);
                     redraw = true;
                 }
@@ -879,7 +901,7 @@ impl Registry {
             }
         }
         let now = Instant::now();
-        let expired: Vec<NoticeKey> = self
+        let expired: Vec<(NoticeKey, u64)> = self
             .notices
             .center()
             .into_iter()
@@ -887,10 +909,10 @@ impl Registry {
             .filter(|e| {
                 matches!((self.shown.get(&e.key), e.notice.timeout), (Some(at), Some(t)) if now >= *at + t)
             })
-            .map(|e| e.key.clone())
+            .map(|e| (e.key.clone(), e.revision))
             .collect();
-        for key in expired {
-            self.dismiss(&key, cx);
+        for (key, revision) in expired {
+            self.dismiss(&key, revision, cx);
         }
         if self.playing.as_ref().is_some_and(|p| now >= p.ends) {
             self.end_overlay();
