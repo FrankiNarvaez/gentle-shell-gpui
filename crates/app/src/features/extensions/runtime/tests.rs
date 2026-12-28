@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gentle_core::extensions::budget::{DRAW, HANDLER, SHARE_WINDOW};
+use gentle_core::extensions::log::LOG_LINE_MAX;
 use gentle_core::extensions::{Budget, DisableReason, Fatal, LogRing, Manifest, Placement};
 use serde_json::{Map, Value, json};
 
@@ -345,6 +346,22 @@ fn tampering_and_malformed_operations_only_reach_the_log() {
         );
     }
     assert_eq!(logs.iter().filter(|l| l.contains("closeNotice")).count(), 2);
+}
+
+/// A long line is cut before it is queued, and what waits in the queue
+/// doesn't hold on to the memory of the whole line.
+#[test]
+fn a_long_log_line_keeps_only_its_prefix_in_memory() {
+    let host = Host::new(Instant::now(), Map::new());
+    let engine = Engine::new(host, Arc::new(AtomicBool::new(false))).unwrap();
+    let code = "gentle.log('x'.repeat(1024 * 1024));";
+    assert_eq!(engine.load(code, &Map::new(), "en"), Ended::Done);
+    let host = engine.host.borrow();
+    let [Op::Log(line)] = &host.effects[..] else {
+        panic!("{} effects", host.effects.len());
+    };
+    assert!(*line == "x".repeat(LOG_LINE_MAX + 1), "{}", line.len());
+    assert!(line.capacity() < 4 * 1024, "holds {}", line.capacity());
 }
 
 #[test]
