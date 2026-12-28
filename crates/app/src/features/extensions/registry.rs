@@ -74,6 +74,8 @@ impl Dirs {
 
 /// A package as listed: valid, or the problems that keep it from running.
 struct Package {
+    /// What the registry knows it by: its folder's name.
+    id: String,
     folder: String,
     path: PathBuf,
     outcome: Result<Valid, Vec<String>>,
@@ -386,12 +388,12 @@ impl Registry {
             .iter()
             .map(|package| {
                 let logs = self
-                    .running(&package.folder)
+                    .running(&package.id)
                     .map(|r| r.ext.logs())
-                    .or_else(|| self.last_logs.get(&package.folder).cloned())
+                    .or_else(|| self.last_logs.get(&package.id).cloned())
                     .unwrap_or_default();
                 let mut view = PackageView {
-                    id: package.folder.clone(),
+                    id: package.id.clone(),
                     folder: package.path.clone(),
                     name: package.folder.clone(),
                     description: None,
@@ -400,11 +402,11 @@ impl Registry {
                     commands: Vec::new(),
                     settings: Vec::new(),
                     logs,
-                    refused: self.refused.as_deref() == Some(package.folder.as_str()),
+                    refused: self.refused.as_deref() == Some(package.id.as_str()),
                 };
                 if let Ok(valid) = &package.outcome {
                     let m = &valid.manifest;
-                    let stored = self.stored_settings(&m.id);
+                    let stored = self.stored_settings(&package.id);
                     let values = resolve(&m.settings, &Value::Object(stored));
                     view.name = m.name.get(&lang).to_string();
                     view.description = m.description.as_ref().map(|d| d.get(&lang).to_string());
@@ -501,7 +503,7 @@ impl Registry {
         if self.saved.remove(folder).is_some() {
             self.persist();
         }
-        self.packages.retain(|p| p.folder != folder);
+        self.packages.retain(|p| p.id != folder);
         self.last_logs.remove(folder);
         let package = self.discard(package, cx).err();
         if self.alive.contains(folder) {
@@ -577,11 +579,11 @@ impl Registry {
         let format = language::text(cx, "extensions.palette.command");
         self.running
             .iter()
-            .filter_map(|r| self.manifest(&r.id))
-            .flat_map(|m| {
+            .filter_map(|r| Some((&r.id, self.manifest(&r.id)?)))
+            .flat_map(|(id, m)| {
                 let name = m.name.get(&lang);
                 m.commands.iter().map(|c| PaletteCommand {
-                    extension: m.id.clone(),
+                    extension: id.clone(),
                     command: c.id.clone(),
                     title: format
                         .replace("{extension}", name)
@@ -752,7 +754,7 @@ impl Registry {
     fn manifest(&self, id: &str) -> Option<&Manifest> {
         self.packages
             .iter()
-            .find(|p| p.folder == id)
+            .find(|p| p.id == id)
             .and_then(|p| p.outcome.as_ref().ok())
             .map(|v| &v.manifest)
     }
@@ -765,23 +767,19 @@ impl Registry {
     }
 
     fn state(&self, package: &Package) -> PackageState {
-        if self
-            .stopping
-            .get(&package.folder)
-            .is_some_and(|s| s.overdue)
-        {
+        if self.stopping.get(&package.id).is_some_and(|s| s.overdue) {
             return PackageState::NotStopped;
         }
         let valid = match &package.outcome {
             Err(problems) => return PackageState::Rejected(problems.clone()),
             Ok(valid) => valid,
         };
-        if self.running(&package.folder).is_some() {
+        if self.running(&package.id).is_some() {
             return PackageState::Running;
         }
-        match self.saved.get(&package.folder) {
+        match self.saved.get(&package.id) {
             Some(s) if s.enabled && s.digest != valid.digest => PackageState::Changed,
-            Some(s) if s.enabled && self.starting(&package.folder) => PackageState::Running,
+            Some(s) if s.enabled && self.starting(&package.id) => PackageState::Running,
             // Enabled and unchanged, neither running nor waiting to start:
             // the limit kept it from starting.
             Some(s) if s.enabled => PackageState::OverLimit,
@@ -815,6 +813,7 @@ impl Registry {
                     }
                 });
                 Package {
+                    id: f.folder.clone(),
                     folder: f.folder,
                     path: f.path,
                     outcome,
@@ -831,23 +830,31 @@ impl Registry {
         for id in stale {
             self.stop(&id, cx);
         }
+        self.start_enabled(code, cx);
+        self.changed(cx);
+    }
+
+    /// Starts the enabled, unchanged packages that aren't running and whose
+    /// code is in `code` (by id), while there is room.
+    fn start_enabled(&mut self, mut code: HashMap<String, String>, cx: &mut Context<Self>) {
         let active = self.active();
         // Those already active (waiting to start, or with a thread that
         // hasn't ended) keep their place; the rest share what is left.
-        let (mut start, waiting): (Vec<Manifest>, Vec<Manifest>) = self
+        let (mut start, waiting): (Vec<String>, Vec<String>) = self
             .packages
             .iter()
-            .filter(|p| self.running(&p.folder).is_none())
-            .filter_map(|p| self.consented(&p.folder).cloned())
-            .partition(|m| active.contains(m.id.as_str()));
-        let room = to_start(active.len(), waiting.iter().map(|m| m.id.clone()).collect());
-        start.extend(waiting.into_iter().filter(|m| room.contains(&m.id)));
-        for manifest in start {
-            if let Some(code) = code.remove(&manifest.id) {
-                self.start(manifest, code, cx);
+            .map(|p| &p.id)
+            .filter(|id| self.running(id).is_none() && code.contains_key(*id))
+            .filter(|id| self.consented(id).is_some())
+            .cloned()
+            .partition(|id| active.contains(id.as_str()));
+        start.extend(to_start(active.len(), waiting));
+        for id in start {
+            let manifest = self.consented(&id).cloned();
+            if let Some((manifest, code)) = manifest.zip(code.remove(&id)) {
+                self.start(&id, manifest, code, cx);
             }
         }
-        self.changed(cx);
     }
 
     /// The manifest of package `id` when it is valid, enabled and unchanged
@@ -856,7 +863,7 @@ impl Registry {
         let valid = self
             .packages
             .iter()
-            .find(|p| p.folder == id)?
+            .find(|p| p.id == id)?
             .outcome
             .as_ref()
             .ok()?;
@@ -985,11 +992,12 @@ impl Registry {
             Err(problems) => (Err(problems), None),
         };
         let package = Package {
+            id: id.clone(),
             folder: id.clone(),
             path: found.path,
             outcome: valid,
         };
-        match self.packages.iter_mut().find(|p| p.folder == id) {
+        match self.packages.iter_mut().find(|p| p.id == id) {
             Some(slot) => *slot = package,
             None => {
                 self.packages.push(package);
@@ -1013,7 +1021,7 @@ impl Registry {
         if !(same && self.running(&id).is_some()) {
             self.stop(&id, cx);
             let manifest = self.manifest(&id).cloned().expect("listed as valid");
-            self.start(manifest, code, cx);
+            self.start(&id, manifest, code, cx);
         }
         self.changed(cx);
     }
@@ -1021,17 +1029,17 @@ impl Registry {
     fn manifest_digest(&self, id: &str) -> Option<String> {
         self.packages
             .iter()
-            .find(|p| p.folder == id)?
+            .find(|p| p.id == id)?
             .outcome
             .as_ref()
             .ok()
             .map(|v| v.digest.clone())
     }
 
-    /// Starts a fresh runtime for `manifest`, once a previous thread of it
+    /// Starts a fresh runtime for package `id`, once a previous thread of it
     /// has ended.
-    fn start(&mut self, manifest: Manifest, code: String, cx: &mut Context<Self>) {
-        let id = manifest.id.clone();
+    fn start(&mut self, id: &str, manifest: Manifest, code: String, cx: &mut Context<Self>) {
+        let id = id.to_string();
         if self.alive.contains(&id) {
             self.after_end.entry(id).or_default().start = Some((manifest, code));
             return;
@@ -1182,7 +1190,7 @@ impl Registry {
             if let Some(after) = self.after_end.remove(&id) {
                 delete(after.package, cx);
                 if let Some((manifest, code)) = after.start {
-                    self.start(manifest, code, cx);
+                    self.start(&id, manifest, code, cx);
                     self.changed(cx);
                 }
             }
