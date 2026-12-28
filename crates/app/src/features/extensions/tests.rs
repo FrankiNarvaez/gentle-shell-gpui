@@ -234,11 +234,15 @@ fn a_package_changed_after_enabling_does_not_run(cx: &mut TestAppContext) {
 
     std::fs::write(dir.join("main.js"), "gentle.log('v2');").unwrap();
     cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
-    // The scan applied: had it started the new files, it would show as
-    // running.
-    wait_state(&registry, "probe", "changed", cx, |s| {
-        *s == PackageState::Changed
+    // The scan applied, and the stopped thread ended with nothing left to
+    // run after it: a start, at the scan or once that thread ended, would
+    // leave a live thread (a runtime runs until it is stopped).
+    wait(cx, "changed, its thread ended", |cx| {
+        state(&registry, "probe", cx) == Some(PackageState::Changed) && live(&registry, cx) == 0
     });
+    draw(cx);
+    assert_eq!(live(&registry, cx), 0);
+    assert_eq!(state(&registry, "probe", cx), Some(PackageState::Changed));
     let logs = view(&registry, "probe", cx).unwrap().logs;
     assert!(!logs.iter().any(|l| l.contains("v2")), "{logs:?}");
     assert_eq!(saved(root, "probe")["enabled"], json!(true));
