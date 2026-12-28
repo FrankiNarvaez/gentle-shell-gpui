@@ -91,13 +91,13 @@ pub fn layer(window: &mut Window, cx: &mut App) -> Option<AnyView> {
 }
 
 /// The running extensions' commands, for the palette.
-#[allow(dead_code, reason = "the palette's caller is pending (T5 report)")]
+#[allow(dead_code, reason = "the palette's caller comes in the next PR")]
 pub fn palette_commands(cx: &App) -> Vec<PaletteCommand> {
     registry(cx).map_or_else(Vec::new, |r| r.read(cx).palette_commands(cx))
 }
 
 /// Runs an extension's command chosen in the palette.
-#[allow(dead_code, reason = "the palette's caller is pending (T5 report)")]
+#[allow(dead_code, reason = "the palette's caller comes in the next PR")]
 pub fn run_command(extension: &str, command: &str, cx: &App) {
     if let Some(registry) = registry(cx) {
         registry.read(cx).run_command(extension, command);
