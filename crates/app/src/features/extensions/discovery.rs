@@ -1,5 +1,5 @@
-//! Finding packages in `<app data>/user-extensions/` (ADR 0005, Trust
-//! model): one folder per package, named after its id, with
+//! Finding packages in `<app data>/user-extensions/` (and, in development
+//! mode, `<app data>/user-extensions-dev/`; ADR 0005, Trust model): one folder per package, named after its id, with
 //! `extension.json` and `main.js`. A folder that can't be a package is
 //! listed with its problems, never skipped silently and never a crash. Every
 //! read is capped, nothing follows a symbolic link, and the digest that
@@ -76,6 +76,26 @@ pub fn scan(dir: &Path) -> Vec<Found> {
             }
         })
         .collect()
+}
+
+/// Every package folder of the development folder `dir`, as [`scan`] finds
+/// them. An id that a folder of `installed` has already is that one's, valid
+/// or not and enabled or not: here it is a problem.
+pub fn scan_dev(dir: &Path, installed: &Path) -> Vec<Found> {
+    let mut found = scan(dir);
+    for Found {
+        folder, outcome, ..
+    } in &mut found
+    {
+        let taken =
+            std::fs::symlink_metadata(installed.join(&*folder)).is_ok_and(|meta| !meta.is_file());
+        if taken {
+            *outcome = Err(vec![format!(
+                "an installed extension already has the id \"{folder}\": remove it or change this one's"
+            )]);
+        }
+    }
+    found
 }
 
 /// The package in `dir`'s folder `folder`, as [`scan`] would find it; `None`

@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use super::discovery::{self, Found};
 use super::overlay::Layer;
 use super::runtime::{Extension, Input, Output, Start};
-use super::saved::{self, Disabled, Saved};
+use super::saved::{self, Dev, Disabled, Saved};
 use crate::shared::backdrop::Frame;
 use crate::shared::{language, themes};
 
@@ -38,12 +38,29 @@ pub const OUTPUTS_PER_WAKE: usize = 32;
 /// number.
 const PENDING: &str = ".pending";
 
+/// How often the development folder is looked at.
+const DEV_POLL: Duration = Duration::from_secs(1);
+
+/// What the id of a package of the development folder starts with. No
+/// folder's name holds a `/`, so it never is an installed package's: neither
+/// its thread, its storage nor what is saved about it can be the other's.
+const DEV_PREFIX: &str = "dev/";
+
+fn dev_id(folder: &str) -> String {
+    format!("{DEV_PREFIX}{folder}")
+}
+
 /// Where the extensions' files live, under the app's data folder.
 pub(super) struct Dirs {
     /// `<app data>/user-extensions`: the packages, the person's.
     pub packages: PathBuf,
     /// `<app data>/user-extension-data`: each extension's storage.
     pub data: PathBuf,
+    /// `<app data>/user-extensions-dev`: the packages being developed.
+    pub dev_packages: PathBuf,
+    /// `<app data>/user-extension-dev-data`: their storage. The app never
+    /// deletes it.
+    pub dev_data: PathBuf,
     /// `<app data>/user-extension-data/.removed`: removed folders, moved
     /// here to be deleted (no extension id starts with `.`), and the
     /// storage deletions still pending ([`Dirs::pending`]). Emptied at
@@ -58,9 +75,19 @@ impl Dirs {
         let data = root.join("user-extension-data");
         Self {
             packages: root.join("user-extensions"),
+            dev_packages: root.join("user-extensions-dev"),
+            dev_data: root.join("user-extension-dev-data"),
             removed: data.join(".removed"),
             data,
             settings: root.join("settings.json"),
+        }
+    }
+
+    /// The folder package `id`'s storage lives in.
+    fn state(&self, id: &str) -> PathBuf {
+        match id.strip_prefix(DEV_PREFIX) {
+            Some(folder) => self.dev_data.join(folder),
+            None => self.data.join(id),
         }
     }
 
@@ -74,12 +101,30 @@ impl Dirs {
 
 /// A package as listed: valid, or the problems that keep it from running.
 struct Package {
-    /// What the registry knows it by: its folder's name.
+    /// What the registry knows it by: its folder's name, after
+    /// [`DEV_PREFIX`] when it is in the development folder.
     id: String,
     folder: String,
     path: PathBuf,
     outcome: Result<Valid, Vec<String>>,
 }
+
+impl Package {
+    fn dev(&self) -> bool {
+        self.id.starts_with(DEV_PREFIX)
+    }
+
+    fn seen(&self) -> Seen {
+        match &self.outcome {
+            Ok(valid) => Ok(valid.digest.clone()),
+            Err(problems) => Err(problems.clone()),
+        }
+    }
+}
+
+/// What a look at a package of the development folder found: its digest, or
+/// its problems.
+type Seen = Result<String, Vec<String>>;
 
 struct Valid {
     manifest: Manifest,
@@ -164,7 +209,8 @@ pub struct SettingView {
 /// One package as Configuration shows it ([`Registry::list`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackageView {
-    /// The folder's name; the extension id when the package is valid.
+    /// The folder's name, which is the extension id when the package is
+    /// valid; after `dev/` when it is in the development folder.
     pub id: String,
     /// The package's folder.
     pub folder: PathBuf,
@@ -183,6 +229,9 @@ pub struct PackageView {
     /// extensions were already active. Until one is turned off or removed,
     /// or an enabling succeeds.
     pub refused: bool,
+    /// It is in the development folder: it runs without being enabled,
+    /// under that folder's consent ([`Registry::set_dev_enabled`]).
+    pub dev: bool,
 }
 
 /// An extension command for the palette ([`Registry::palette_commands`]).
@@ -201,7 +250,18 @@ pub struct Registry {
     dirs: Dirs,
     app_start: Instant,
     packages: Vec<Package>,
+    /// What is known about each package, by id. A development package is
+    /// saved as enabled with each content it runs, in memory only; of it,
+    /// the file keeps the setting values ([`Self::persist`]).
     saved: BTreeMap<String, Saved>,
+    /// The person's consent to run what the development folder holds.
+    dev_enabled: bool,
+    /// Looks at the development folder while there is consent.
+    dev_poll: Option<Task<()>>,
+    /// What the last look found, by folder name.
+    dev_seen: HashMap<String, Seen>,
+    /// Development packages whose next start is a reload.
+    reloaded: HashSet<String>,
     running: Vec<Running>,
     /// Extensions whose thread hasn't ended yet (running or stopping), or
     /// whose storage is being deleted in place ([`Self::delete_data`]).
@@ -253,9 +313,19 @@ pub struct Registry {
 
 impl Registry {
     pub(super) fn new(dirs: Dirs, app_start: Instant, cx: &mut Context<Self>) -> Self {
-        let saved = themes::read_key(&dirs.settings, saved::KEY)
+        let mut saved = themes::read_key(&dirs.settings, saved::KEY)
             .map(|value| saved::from_json(&value))
             .unwrap_or_default();
+        let dev = themes::read_key(&dirs.settings, saved::DEV_KEY)
+            .map(|value| saved::dev_from_json(&value))
+            .unwrap_or_default();
+        saved.extend(dev.settings.into_iter().map(|(folder, settings)| {
+            let entry = Saved {
+                settings,
+                ..Default::default()
+            };
+            (dev_id(&folder), entry)
+        }));
         // What an earlier run didn't finish deleting, listed before this one
         // adds anything: storage deletions still pending (a name that isn't
         // an id's is ignored), and what it had moved aside.
@@ -326,6 +396,10 @@ impl Registry {
             app_start,
             packages: Vec::new(),
             saved,
+            dev_enabled: dev.enabled,
+            dev_poll: None,
+            dev_seen: HashMap::new(),
+            reloaded: HashSet::new(),
             running: Vec::new(),
             alive: HashSet::new(),
             stopping: HashMap::new(),
@@ -358,6 +432,9 @@ impl Registry {
             this.delete_data(&id, cx);
         }
         this.reload(cx);
+        if this.dev_enabled {
+            this.poll_dev(cx);
+        }
         this
     }
 }
@@ -374,13 +451,56 @@ impl Registry {
         self.dirs.packages.clone()
     }
 
+    /// The development folder (`<app data>/user-extensions-dev`), created
+    /// once there is consent to run what it holds.
+    pub fn dev_dir(&self) -> PathBuf {
+        self.dirs.dev_packages.clone()
+    }
+
+    /// Whether the person consented to run what the development folder
+    /// holds.
+    pub fn dev_enabled(&self) -> bool {
+        self.dev_enabled
+    }
+
+    /// Gives or takes back the consent to run whatever the development
+    /// folder holds, now and as it changes; saved. Given, the folder is
+    /// looked at every [`DEV_POLL`]. Taken back, that ends and every
+    /// development extension stops; their storage and settings stay. It
+    /// never applies to installed packages.
+    pub fn set_dev_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on == self.dev_enabled {
+            return;
+        }
+        self.dev_enabled = on;
+        if on {
+            self.poll_dev(cx);
+        } else {
+            self.dev_poll = None;
+            self.dev_seen.clear();
+            self.refused = None;
+            let ids: Vec<String> = self
+                .packages
+                .iter()
+                .filter(|p| p.dev())
+                .map(|p| p.id.clone())
+                .collect();
+            for id in ids {
+                self.drop_dev(&id, cx);
+            }
+        }
+        self.persist(DEV_PREFIX);
+        self.changed(cx);
+    }
+
     /// Counts the changes the entity notified: a view can tell whether
     /// [`Self::list`] may differ from what it drew.
     pub fn version(&self) -> u64 {
         self.version
     }
 
-    /// Every package found, by folder name, with its state, its texts in
+    /// Every package found, by folder name, those of the development folder
+    /// last, with its state, its texts in
     /// the interface language, its commands and settings, and its log.
     pub fn list(&self, cx: &App) -> Vec<PackageView> {
         let lang = language::code(cx);
@@ -403,6 +523,7 @@ impl Registry {
                     settings: Vec::new(),
                     logs,
                     refused: self.refused.as_deref() == Some(package.id.as_str()),
+                    dev: package.dev(),
                 };
                 if let Ok(valid) = &package.outcome {
                     let m = &valid.manifest;
@@ -466,7 +587,7 @@ impl Registry {
         if let Some(entry) = self.saved.get_mut(id) {
             entry.enabled = false;
             entry.disabled = None;
-            self.persist();
+            self.persist(id);
         }
         if let Some(after) = self.after_end.get_mut(id) {
             after.start = None;
@@ -501,7 +622,7 @@ impl Registry {
         self.refused = None;
         self.stop(folder, cx);
         if self.saved.remove(folder).is_some() {
-            self.persist();
+            self.persist(folder);
         }
         self.packages.retain(|p| p.id != folder);
         self.last_logs.remove(folder);
@@ -563,7 +684,7 @@ impl Registry {
         let entry = self.saved.entry(id.to_string()).or_default();
         entry.settings.insert(key.to_string(), stored);
         let values = entry.settings.clone();
-        self.persist();
+        self.persist(id);
         if let Some(running) = self.running(id) {
             running.ext.send(Input::Settings(values));
         }
@@ -790,18 +911,38 @@ impl Registry {
         }
     }
 
-    /// Writes the saved states to the app's `settings.json`, keeping its
-    /// other keys. At once, as the app's other settings are, so two quick
-    /// changes can't land swapped.
-    fn persist(&self) {
-        let value = saved::to_json(&self.saved);
-        if let Err(err) = themes::write_key(&self.dirs.settings, saved::KEY, value) {
+    /// Writes what is saved about package `id` to the app's `settings.json`,
+    /// with the rest of its folder's, keeping the file's other keys. At once,
+    /// as the app's other settings are, so two quick changes can't land
+    /// swapped.
+    fn persist(&self, id: &str) {
+        let (key, value) = if id.starts_with(DEV_PREFIX) {
+            let settings = self.saved.iter().filter_map(|(id, saved)| {
+                let folder = id.strip_prefix(DEV_PREFIX)?;
+                (!saved.settings.is_empty()).then(|| (folder.to_string(), saved.settings.clone()))
+            });
+            let dev = Dev {
+                enabled: self.dev_enabled,
+                settings: settings.collect(),
+            };
+            (saved::DEV_KEY, saved::dev_to_json(&dev))
+        } else {
+            let installed = self
+                .saved
+                .iter()
+                .filter(|(id, _)| !id.starts_with(DEV_PREFIX));
+            (saved::KEY, saved::to_json(installed))
+        };
+        if let Err(err) = themes::write_key(&self.dirs.settings, key, value) {
             eprintln!("gentle-shell-gpui: could not save the extensions' state: {err}");
         }
     }
 
     fn apply_scan(&mut self, found: Vec<Found>, cx: &mut Context<Self>) {
         let mut code = HashMap::new();
+        let dev = std::mem::take(&mut self.packages)
+            .into_iter()
+            .filter(Package::dev);
         self.packages = found
             .into_iter()
             .map(|f| {
@@ -819,6 +960,7 @@ impl Registry {
                     outcome,
                 }
             })
+            .chain(dev)
             .collect();
         // What runs must still be what the person enabled.
         let stale: Vec<String> = self
@@ -832,6 +974,119 @@ impl Registry {
         }
         self.start_enabled(code, cx);
         self.changed(cx);
+    }
+
+    /// Looks at the development folder now and every [`DEV_POLL`] after each
+    /// look ends, off the UI thread, until the task is dropped.
+    fn poll_dev(&mut self, cx: &mut Context<Self>) {
+        let (dir, installed) = (self.dirs.dev_packages.clone(), self.dirs.packages.clone());
+        self.dev_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let (dir, installed) = (dir.clone(), installed.clone());
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { discovery::scan_dev(&dir, &installed) })
+                    .await;
+                if this.update(cx, |r, cx| r.apply_dev(found, cx)).is_err() {
+                    return;
+                }
+                cx.background_executor().timer(DEV_POLL).await;
+            }
+        }));
+    }
+
+    /// What a look at the development folder found. A package counts once
+    /// two looks in a row found the same, so one being saved isn't taken
+    /// halfway: a new content runs, in place of the one before; a problem
+    /// stops it; a package that went is dropped.
+    fn apply_dev(&mut self, found: Vec<Found>, cx: &mut Context<Self>) {
+        let seen = found
+            .iter()
+            .map(|f| {
+                let seen = match &f.outcome {
+                    Ok(loaded) => Ok(loaded.digest.clone()),
+                    Err(problems) => Err(problems.clone()),
+                };
+                (f.folder.clone(), seen)
+            })
+            .collect();
+        let before = std::mem::replace(&mut self.dev_seen, seen);
+        let gone: Vec<String> = self
+            .packages
+            .iter()
+            .filter(|p| p.dev())
+            .filter(|p| !before.contains_key(&p.folder) && !self.dev_seen.contains_key(&p.folder))
+            .map(|p| p.id.clone())
+            .collect();
+        let mut changed = !gone.is_empty();
+        for id in gone {
+            self.drop_dev(&id, cx);
+        }
+        let mut code = HashMap::new();
+        for f in found {
+            let seen = &self.dev_seen[&f.folder];
+            if before.get(&f.folder) != Some(seen) {
+                continue;
+            }
+            let id = dev_id(&f.folder);
+            let listed = self.packages.iter().find(|p| p.id == id).map(Package::seen);
+            if listed.as_ref() != Some(seen) {
+                changed = true;
+                self.drop_dev(&id, cx);
+                if listed.is_some() {
+                    self.reloaded.insert(id.clone());
+                }
+                if let Ok(loaded) = &f.outcome {
+                    let entry = self.saved.entry(id.clone()).or_default();
+                    entry.enabled = true;
+                    entry.digest = loaded.digest.clone();
+                }
+                self.packages.push(Package {
+                    id: id.clone(),
+                    folder: f.folder,
+                    path: f.path,
+                    outcome: match &f.outcome {
+                        Ok(loaded) => Ok(Valid {
+                            manifest: loaded.manifest.clone(),
+                            digest: loaded.digest.clone(),
+                        }),
+                        Err(problems) => Err(problems.clone()),
+                    },
+                });
+            }
+            if let Ok(loaded) = f.outcome {
+                code.insert(id, loaded.code);
+            }
+        }
+        self.sort_packages();
+        let running = self.running.len();
+        self.start_enabled(code, cx);
+        if changed || self.running.len() != running {
+            self.changed(cx);
+        }
+    }
+
+    /// Stops development package `id` and takes it off the list, with a
+    /// start of it that waits; its storage and setting values stay.
+    fn drop_dev(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.packages.retain(|p| p.id != id);
+        self.reloaded.remove(id);
+        if let Some(entry) = self.saved.get_mut(id) {
+            *entry = Saved {
+                settings: std::mem::take(&mut entry.settings),
+                ..Default::default()
+            };
+        }
+        if let Some(after) = self.after_end.get_mut(id) {
+            after.start = None;
+        }
+        self.stop(id, cx);
+    }
+
+    /// By folder name, those of the development folder last.
+    fn sort_packages(&mut self) {
+        self.packages
+            .sort_by(|a, b| (a.dev(), &a.folder).cmp(&(b.dev(), &b.folder)));
     }
 
     /// Starts the enabled, unchanged packages that aren't running and whose
@@ -1001,7 +1256,7 @@ impl Registry {
             Some(slot) => *slot = package,
             None => {
                 self.packages.push(package);
-                self.packages.sort_by(|a, b| a.folder.cmp(&b.folder));
+                self.sort_packages();
             }
         }
         let Some(code) = code else {
@@ -1017,7 +1272,7 @@ impl Registry {
         entry.enabled = true;
         entry.digest = digest;
         entry.disabled = None;
-        self.persist();
+        self.persist(&id);
         if !(same && self.running(&id).is_some()) {
             self.stop(&id, cx);
             let manifest = self.manifest(&id).cloned().expect("listed as valid");
@@ -1046,8 +1301,10 @@ impl Registry {
         }
         // A deletion that failed is given up here: at the next start it would
         // take what this runtime stores.
-        clear_pending(&self.dirs.pending(&id));
-        let state_dir = self.dirs.data.join(&id);
+        if !id.starts_with(DEV_PREFIX) {
+            clear_pending(&self.dirs.pending(&id));
+        }
+        let state_dir = self.dirs.state(&id);
         let kept = self.in_place.remove(&id) && std::fs::symlink_metadata(&state_dir).is_ok();
         let (wake, woken) = async_channel::bounded(1);
         let ext = Extension::start(Start {
@@ -1061,6 +1318,9 @@ impl Registry {
         });
         if kept {
             ext.log("its storage may hold data from the extension with this id that was removed: it could not be deleted");
+        }
+        if self.reloaded.remove(&id) {
+            ext.log("reloaded: its files changed");
         }
         // Its pings reach the pump; its channel closing means its thread
         // ended (storage saved), which a new start or a removal waits for.
@@ -1240,7 +1500,7 @@ impl Registry {
                     let entry = self.saved.entry(id.clone()).or_default();
                     entry.enabled = false;
                     entry.disabled = Some(Disabled::new(&reason, saved::now_secs()));
-                    self.persist();
+                    self.persist(&id);
                     self.stop(&id, cx);
                     changed = true;
                 }
@@ -1343,11 +1603,13 @@ impl Registry {
         self.alive.len()
     }
 
-    /// Stops every extension: their threads save storage and end. For quit.
+    /// Stops every extension: their threads save storage and end. For quit,
+    /// so the development folder is no longer looked at either.
     /// A start waiting for a thread to end is dropped, so none begins that
     /// quit doesn't wait for. A storage deletion that waits runs if its thread
     /// ends before the app does, else at the next start.
     pub(super) fn stop_all(&mut self, cx: &mut Context<Self>) -> (usize, Receiver<String>) {
+        self.dev_poll = None;
         for after in self.after_end.values_mut() {
             after.start = None;
         }

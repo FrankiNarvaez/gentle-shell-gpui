@@ -16,6 +16,13 @@
 //! turning it off leaves no reason); `at` is in seconds since 1970. A
 //! malformed entry or field reads as its default, so a hand-edited file
 //! never keeps the app from starting.
+//!
+//! Development mode has a key of its own, [`DEV_KEY`]: the consent to run
+//! what the development folder holds, and its packages' setting values.
+//!
+//! ```json
+//! "extensionsDev": { "enabled": true, "settings": { "hello": { "every-minutes": 30 } } }
+//! ```
 
 use std::collections::BTreeMap;
 
@@ -24,6 +31,18 @@ use serde_json::{Map, Value, json};
 
 /// The key in the app's `settings.json`.
 pub const KEY: &str = "extensions";
+
+/// Development mode's key in the app's `settings.json`.
+pub const DEV_KEY: &str = "extensionsDev";
+
+/// What the app keeps about development mode.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Dev {
+    /// The person consented to run what the development folder holds.
+    pub enabled: bool,
+    /// The person's setting values, by extension id.
+    pub settings: BTreeMap<String, Map<String, Value>>,
+}
 
 /// One extension's saved state.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -165,11 +184,32 @@ pub fn from_json(value: &Value) -> BTreeMap<String, Saved> {
         .collect()
 }
 
+/// Development mode's state in `value` (the key's value). Anything but
+/// `"enabled": true` in an object is no consent.
+pub fn dev_from_json(value: &Value) -> Dev {
+    Dev {
+        enabled: value.get("enabled") == Some(&Value::Bool(true)),
+        settings: value
+            .get("settings")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| is_valid_id(id))
+            .filter_map(|(id, values)| Some((id.clone(), values.as_object()?.clone())))
+            .collect(),
+    }
+}
+
+/// `dev` as the key's value.
+pub fn dev_to_json(dev: &Dev) -> Value {
+    json!({ "enabled": dev.enabled, "settings": dev.settings })
+}
+
 /// `saved` as the key's value.
-pub fn to_json(saved: &BTreeMap<String, Saved>) -> Value {
+pub fn to_json<'a>(saved: impl IntoIterator<Item = (&'a String, &'a Saved)>) -> Value {
     Value::Object(
         saved
-            .iter()
+            .into_iter()
             .map(|(id, s)| {
                 let disabled = s.disabled.as_ref().map_or(
                     Value::Null,

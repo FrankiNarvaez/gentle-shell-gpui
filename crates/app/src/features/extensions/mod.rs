@@ -2,7 +2,8 @@
 //! that each run on their own thread and reach the app only through
 //! generic, bounded surfaces.
 //!
-//! - [`discovery`] finds the packages in `<app data>/user-extensions/`.
+//! - [`discovery`] finds the packages in `<app data>/user-extensions/` and,
+//!   in development mode, `<app data>/user-extensions-dev/`.
 //! - [`saved`] is what the app keeps about them in its `settings.json`
 //!   (`extensions`): enabled, the digest consent is bound to, why the app
 //!   disabled one, the setting values.

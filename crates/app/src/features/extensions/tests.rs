@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    Context, Entity, IntoElement, Modifiers, ParentElement as _, Render, Styled as _,
-    TestAppContext, VisualTestContext, Window, div,
+    AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render,
+    Styled as _, TestAppContext, VisualTestContext, Window, div,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -1673,3 +1673,5 @@ fn worst_case_frame_at_the_caps_paints_within_8_ms(cx: &mut TestAppContext) {
     );
     assert!(p95 < 8 * MS, "p95 {p95:?}");
 }
+
+mod dev;
