@@ -755,7 +755,7 @@ On by default; Configuration → Water reminder turns it off, changes how often 
 
 ### User extensions — Your own JavaScript, on its own thread
 
-> **Planned.** This version has the runtime but nothing in the app starts it yet, so packages aren't loaded and Configuration has no Extensions page. What follows describes how it will work.
+> **Planned.** This version has the runtime but nothing in the app starts it yet, so packages aren't loaded and Configuration doesn't list them (its Extensions page is for Gentle Shell's own). What follows describes how it will work.
 
 Drop a folder with `extension.json` and `main.js` into `<app data>/user-extensions/` and the app runs it: timers, notices with actions, palette commands, settings drawn in Configuration, private storage and a short animation over the window. Not Gentle Shell's (Pi's) extensions: these run in the app, not in an agent. Author guide: [`extensions.md`](extensions.md); examples in [`extensions/examples/`](extensions/examples/).
 
