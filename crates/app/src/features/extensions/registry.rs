@@ -473,8 +473,10 @@ impl Registry {
     /// deletes `<user-extensions>/<folder>` and, for a valid id,
     /// `<user-extension-data>/<folder>` once its thread has ended. The
     /// package leaves the extensions folder at once, so a package added
-    /// again under that name is a new one, never deleted for this removal;
-    /// enabling it waits for the thread and starts without this storage.
+    /// again under that name is a new one, not deleted for this removal;
+    /// enabling it waits for the thread and starts without this storage. One
+    /// that couldn't be moved out is deleted in place once the thread ends,
+    /// whatever is there then, unless the person enables that id before.
     /// Refuses a name that isn't one plain folder directly inside the
     /// extensions folder. Asks nothing: confirming is the caller's.
     pub fn remove(&mut self, folder: &str, cx: &mut Context<Self>) -> Result<(), String> {
