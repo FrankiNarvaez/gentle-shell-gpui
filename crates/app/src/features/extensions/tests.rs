@@ -17,6 +17,7 @@ use gentle_core::extensions::lifecycle::STOP_WAIT;
 use super::registry::{PackageState, PackageView, Registry};
 use super::runtime::tests::{Scratch, hold};
 use super::saved::Reason;
+use super::testing::enable_in_settings;
 use crate::shared::{language, themes};
 
 const MS: Duration = Duration::from_millis(1);
@@ -501,6 +502,123 @@ fn removing_a_thread_that_does_not_stop_keeps_its_files_while_it_lives(cx: &mut 
     wait(cx, "both folders deleted", |_| {
         !package.exists() && !data.exists()
     });
+}
+
+/// Packages `ext-01`, `ext-02`… in data folder `root`: each logs `started`
+/// and stores `n`.
+fn install_many(root: &Path, count: usize) -> Vec<String> {
+    (1..=count)
+        .map(|n| {
+            let id = format!("ext-{n:02}");
+            let code = "gentle.log('started'); gentle.storage.set('n', 1);";
+            install(root, &id, &manifest(&id, ""), code);
+            id
+        })
+        .collect()
+}
+
+fn running(registry: &Entity<Registry>, ids: &[String], cx: &mut VisualTestContext) -> bool {
+    ids.iter()
+        .all(|id| state(registry, id, cx) == Some(PackageState::Running))
+}
+
+/// At start, with 17 enabled, the first 16 by id run and the last shows as
+/// not started because of the limit, still enabled; a reload doesn't start
+/// it; once one is turned off, enabling it starts it.
+#[gpui::test]
+fn at_start_the_first_16_by_id_run_and_the_rest_wait_for_room(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-limit-start");
+    let root = scratch.path();
+    let ids = install_many(root, 17);
+    let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+    enable_in_settings(root, &all);
+    let entry = saved(root, "ext-17");
+    let (registry, cx) = setup(cx, root);
+    wait(cx, "16 running and 1 over the limit", |cx| {
+        running(&registry, &ids[..16], cx)
+            && state(&registry, "ext-17", cx) == Some(PackageState::OverLimit)
+    });
+    logged(&registry, "ext-16", "started", cx);
+
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
+    std::thread::sleep(200 * MS);
+    draw(cx);
+    assert_eq!(
+        state(&registry, "ext-17", cx),
+        Some(PackageState::OverLimit)
+    );
+    let view17 = view(&registry, "ext-17", cx).unwrap();
+    assert!(view17.logs.is_empty(), "{:?}", view17.logs);
+    assert!(!view17.refused);
+    assert_eq!(saved(root, "ext-17"), entry);
+    assert!(!root.join("user-extension-data").join("ext-17").exists());
+
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("ext-01", cx)));
+    enable(&registry, "ext-17", cx);
+    logged(&registry, "ext-17", "started", cx);
+    assert_eq!(saved(root, "ext-17")["enabled"], json!(true));
+}
+
+/// With 16 active, enabling a 17th is refused and changes nothing about it:
+/// not saved, not started, its storage as it was. Enabling one already
+/// running still works. A thread that didn't stop counts as active.
+#[gpui::test]
+fn enabling_a_17th_is_refused_and_changes_nothing(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-limit-enable");
+    let root = scratch.path();
+    let ids = install_many(root, 17);
+    let first: Vec<&str> = ids[..16].iter().map(String::as_str).collect();
+    enable_in_settings(root, &first);
+    let data = root.join("user-extension-data").join("ext-17");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("storage.json"), r#"{"n":0}"#).unwrap();
+    let (registry, cx) = setup(cx, root);
+    wait(cx, "16 running", |cx| {
+        running(&registry, &ids[..16], cx)
+            && state(&registry, "ext-17", cx) == Some(PackageState::Off)
+    });
+    let refused = |cx: &mut VisualTestContext| view(&registry, "ext-17", cx).unwrap().refused;
+    let unchanged = |cx: &mut VisualTestContext| {
+        std::thread::sleep(200 * MS);
+        draw(cx);
+        assert_eq!(state(&registry, "ext-17", cx), Some(PackageState::Off));
+        assert_eq!(saved(root, "ext-17"), Value::Null);
+        assert_eq!(
+            std::fs::read_to_string(data.join("storage.json")).unwrap(),
+            r#"{"n":0}"#
+        );
+        assert!(view(&registry, "ext-17", cx).unwrap().logs.is_empty());
+    };
+
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("ext-17", cx)));
+    wait(cx, "refused", refused);
+    unchanged(cx);
+    assert!(!view(&registry, "ext-01", cx).unwrap().refused);
+
+    // One already running is enabled again as before.
+    enable(&registry, "ext-01", cx);
+    assert!(!view(&registry, "ext-01", cx).unwrap().refused);
+
+    // A thread that didn't stop still counts.
+    let held = hold(&root.join("user-extension-data").join("ext-02"));
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("ext-02", cx)));
+    assert!(!refused(cx), "turning one off clears the refusal");
+    cx.executor().advance_clock(STOP_WAIT);
+    wait_state(&registry, "ext-02", "not stopped", cx, |s| {
+        *s == PackageState::NotStopped
+    });
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("ext-17", cx)));
+    wait(cx, "refused again", refused);
+    unchanged(cx);
+
+    drop(held);
+    wait_state(&registry, "ext-02", "ended", cx, |s| {
+        *s == PackageState::Off
+    });
+    enable(&registry, "ext-17", cx);
+    logged(&registry, "ext-17", "started", cx);
+    assert_eq!(saved(root, "ext-17")["enabled"], json!(true));
+    assert!(!refused(cx));
 }
 
 /// A setting is checked against its declaration, saved and sent; the

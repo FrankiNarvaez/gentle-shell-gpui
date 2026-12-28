@@ -107,7 +107,7 @@ Experimental TypeScript types for `api: 0` and a development mode (a folder watc
 
 - Maintainers stop owning integrations and start owning a **public contract**. That is why it stays experimental until real extensions have shaped it, and why every surface is general.
 - Some things will never fit: direct GPUI access, native views, per-frame zero-latency interaction (a code editor, an action game). Measured prototype round trips: a notice action reached the extension and its storage in ~7 ms in the app; a click redrawing a managed tree took ~0.5–0.9 ms in a test window.
-- The 32 MiB heap bounds QuickJS's allocations, not everything an extension costs (native buffers, frames, queues). The aggregate is bounded first by a maximum number of active extensions, then by a budget shared by all of them for CPU, memory and messages; until the host enforces the maximum, it is bounded only by how many extensions the person enables. Configuration shows each one's status so a heavy one can be found.
+- The 32 MiB heap bounds QuickJS's allocations, not everything an extension costs (native buffers, frames, queues). The aggregate is bounded first by a maximum number of active extensions (16, enforced by the host), then by a budget shared by all of them for CPU, memory and messages, which the host doesn't enforce yet. Configuration shows each one's status so a heavy one can be found.
 - Not yet proven: Windows and Linux numbers and clock behavior, many extensions drawing on slow hardware, the out-of-process path, the 3.2× vs 0.65× CPU gap of the water reminder.
 
 ## Alternatives rejected

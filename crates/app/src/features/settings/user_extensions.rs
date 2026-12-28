@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use gentle_core::extensions::lifecycle::ACTIVE_MAX;
 use gentle_core::extensions::{SettingDecl, SettingKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -282,6 +283,11 @@ fn state_chip(state: &PackageState, cx: &App) -> (String, Hsla) {
             text("settings.user_extensions.state.not_stopped"),
             ui::danger(),
         ),
+        PackageState::OverLimit => (
+            text("settings.user_extensions.state.over_limit")
+                .replace("{max}", &ACTIVE_MAX.to_string()),
+            ui::warning(),
+        ),
     }
 }
 
@@ -491,6 +497,13 @@ impl UserExtensions {
             );
         if let Some(question) = self.question(p, cx) {
             card = card.child(question);
+        }
+        if p.refused {
+            card = card.child(note(
+                Tone::Warning,
+                language::text(cx, "settings.user_extensions.limit_refused")
+                    .replace("{max}", &ACTIVE_MAX.to_string()),
+            ));
         }
         if let Some((_, error)) = self.remove_error.as_ref().filter(|(at, _)| *at == id) {
             card = card.child(note(

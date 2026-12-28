@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use gentle_core::extensions::budget::{DRAW, WINDOW};
-use gentle_core::extensions::lifecycle::STOP_WAIT;
+use gentle_core::extensions::lifecycle::{STOP_WAIT, has_room, to_start};
 use gentle_core::extensions::{
     Budget, Manifest, NoticeKey, NoticeQueue, SettingDecl, Supervisor, is_valid_id, resolve,
     validate_set,
@@ -111,6 +111,9 @@ pub enum PackageState {
     /// Its thread didn't end within [`STOP_WAIT`] of being asked to stop:
     /// it isn't started again and its files aren't deleted while it lives.
     NotStopped,
+    /// Enabled, but not started: `ACTIVE_MAX` others were already active.
+    /// Enabling it again once there is room starts it.
+    OverLimit,
 }
 
 /// A manifest command, its title in the interface language.
@@ -146,6 +149,10 @@ pub struct PackageView {
     /// Its log, oldest line first: the running runtime's, or the last one
     /// it had before it stopped (in memory only).
     pub logs: Vec<String>,
+    /// The last try to enable it was refused, nothing changed: `ACTIVE_MAX`
+    /// extensions were already active. Until one is turned off or removed,
+    /// or an enabling succeeds.
+    pub refused: bool,
 }
 
 /// An extension command for the palette ([`Registry::palette_commands`]).
@@ -174,6 +181,8 @@ pub struct Registry {
     stopping: HashMap<String, Stopping>,
     /// Counts the stops.
     stops: u64,
+    /// The extension whose last enabling the limit refused.
+    refused: Option<String>,
     after_end: HashMap<String, AfterEnd>,
     /// The last log of extensions that stopped.
     last_logs: HashMap<String, Vec<String>>,
@@ -262,6 +271,7 @@ impl Registry {
             alive: HashSet::new(),
             stopping: HashMap::new(),
             stops: 0,
+            refused: None,
             after_end: HashMap::new(),
             last_logs: HashMap::new(),
             notices: NoticeQueue::default(),
@@ -327,6 +337,7 @@ impl Registry {
                     commands: Vec::new(),
                     settings: Vec::new(),
                     logs,
+                    refused: self.refused.as_deref() == Some(package.folder.as_str()),
                 };
                 if let Ok(valid) = &package.outcome {
                     let m = &valid.manifest;
@@ -360,6 +371,8 @@ impl Registry {
     /// Enables package `id`: reads it again (off the UI thread), and when
     /// it is valid stores its digest as the person's consent and starts a
     /// fresh runtime. A package with problems is listed with them instead.
+    /// With `ACTIVE_MAX` others active it is refused and nothing about it
+    /// changes: its view says so ([`PackageView::refused`]).
     pub fn enable(&mut self, id: &str, cx: &mut Context<Self>) {
         if !is_valid_id(id) {
             return;
@@ -378,6 +391,7 @@ impl Registry {
     /// Turns extension `id` off: its runtime stops, its notices and overlay
     /// go, and it stays off (without a reason) until enabled again.
     pub fn disable(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.refused = None;
         if let Some(entry) = self.saved.get_mut(id) {
             entry.enabled = false;
             entry.disabled = None;
@@ -405,6 +419,7 @@ impl Registry {
         }
         let package = self.dirs.packages.join(folder);
         let data = is_valid_id(folder).then(|| self.dirs.data.join(folder));
+        self.refused = None;
         self.stop(folder, cx);
         if self.saved.remove(folder).is_some() {
             self.persist();
@@ -423,7 +438,8 @@ impl Registry {
 
     /// Looks at the extensions folder again (off the UI thread): new
     /// packages are listed (off), packages whose files changed since they
-    /// were enabled stop, enabled ones that aren't running start.
+    /// were enabled stop, enabled ones that aren't running start, the first
+    /// by id while fewer than `ACTIVE_MAX` are active.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.scan += 1;
         let (scan, dir) = (self.scan, self.dirs.packages.clone());
@@ -679,7 +695,10 @@ impl Registry {
         }
         match self.saved.get(&package.folder) {
             Some(s) if s.enabled && s.digest != valid.digest => PackageState::Changed,
-            Some(s) if s.enabled => PackageState::Running,
+            Some(s) if s.enabled && self.starting(&package.folder) => PackageState::Running,
+            // Enabled and unchanged, neither running nor waiting to start:
+            // the limit kept it from starting.
+            Some(s) if s.enabled => PackageState::OverLimit,
             Some(Saved {
                 disabled: Some(d), ..
             }) => PackageState::Disabled(d.clone()),
@@ -726,12 +745,18 @@ impl Registry {
         for id in stale {
             self.stop(&id, cx);
         }
-        let start: Vec<Manifest> = self
+        let (waiting, mut start): (Vec<Manifest>, Vec<Manifest>) = self
             .packages
             .iter()
             .filter(|p| self.running(&p.folder).is_none())
             .filter_map(|p| self.consented(&p.folder).cloned())
-            .collect();
+            .partition(|m| !self.starting(&m.id));
+        // Those already waiting to start are counted as active.
+        let room = to_start(
+            self.active().len(),
+            waiting.iter().map(|m| m.id.clone()).collect(),
+        );
+        start.extend(waiting.into_iter().filter(|m| room.contains(&m.id)));
         for manifest in start {
             if let Some(code) = code.remove(&manifest.id) {
                 self.start(manifest, code, cx);
@@ -756,11 +781,44 @@ impl Registry {
             .then_some(&valid.manifest)
     }
 
+    /// Whether extension `id` waits for its previous thread to end to start.
+    fn starting(&self, id: &str) -> bool {
+        matches!(self.after_end.get(id), Some(AfterEnd::Start(..)))
+    }
+
+    /// The extensions that count toward `ACTIVE_MAX`: running, waiting to
+    /// start, or not stopped.
+    fn active(&self) -> HashSet<&str> {
+        let starting = self
+            .after_end
+            .iter()
+            .filter(|(_, after)| matches!(after, AfterEnd::Start(..)))
+            .map(|(id, _)| id.as_str());
+        let not_stopped = self
+            .stopping
+            .iter()
+            .filter(|(_, s)| s.overdue)
+            .map(|(id, _)| id.as_str());
+        self.running
+            .iter()
+            .map(|r| r.id.as_str())
+            .chain(starting)
+            .chain(not_stopped)
+            .collect()
+    }
+
     fn enable_found(&mut self, found: Option<Found>, cx: &mut Context<Self>) {
         let Some(found) = found else {
             return;
         };
         let id = found.folder.clone();
+        let active = self.active();
+        if !active.contains(id.as_str()) && !has_room(active.len()) {
+            self.refused = Some(id);
+            self.changed(cx);
+            return;
+        }
+        self.refused = None;
         let (valid, code) = match found.outcome {
             Ok(loaded) => (
                 Ok(Valid {

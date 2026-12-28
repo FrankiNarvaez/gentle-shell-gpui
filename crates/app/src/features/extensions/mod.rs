@@ -124,6 +124,32 @@ pub(crate) mod testing {
         dir
     }
 
+    /// Saves packages `ids` of data folder `root` as enabled, with the
+    /// digests of their files now, as enabling them would.
+    pub(crate) fn enable_in_settings(root: &Path, ids: &[&str]) {
+        let found = super::discovery::scan(&root.join("user-extensions"));
+        let saved: std::collections::BTreeMap<String, super::saved::Saved> = found
+            .into_iter()
+            .filter(|f| ids.contains(&f.folder.as_str()))
+            .map(|f| {
+                let digest = f.outcome.expect("a valid package").digest;
+                let entry = super::saved::Saved {
+                    enabled: true,
+                    digest,
+                    ..Default::default()
+                };
+                (f.folder, entry)
+            })
+            .collect();
+        assert_eq!(saved.len(), ids.len(), "every package found");
+        crate::shared::themes::write_key(
+            &root.join("settings.json"),
+            super::saved::KEY,
+            super::saved::to_json(&saved),
+        )
+        .unwrap();
+    }
+
     /// Starts the extensions over data folder `root` as the app does, with
     /// the interface in English.
     pub(crate) fn init(cx: &mut TestAppContext, root: &Path) -> Entity<Registry> {

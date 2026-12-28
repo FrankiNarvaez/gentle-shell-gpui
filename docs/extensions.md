@@ -189,6 +189,8 @@ A disabled extension stays disabled after a restart, with its reason, until you 
 
 **Stopping.** Turning an extension off, the app disabling it, removing it or changing its files stops it: the running call is cut off, its storage is saved and its thread ends, usually within milliseconds. The window never waits for it. A thread that hasn't ended 5 s later (stuck where a stop can't cut it off) shows as **Not stopped** in Configuration → Extensions, with a line in its log. While that thread lives the extension isn't started again (enabling it waits) and its package and storage aren't deleted (removing it waits); once it ends, what waited happens. A thread can't be killed: if it never ends, restarting the app ends it.
 
+**At most 16 at once.** At most 16 extensions are active at the same time: running, about to start, or not stopped. Enabling one more is refused, and nothing about it changes (it stays off, its storage untouched), until you turn another off or remove it. If more than 16 are enabled when the app starts or reloads the folder, the first 16 by id run and the rest show as **Not started** in Configuration → Extensions; once there is room, enable one to start it.
+
 ## Storage
 
 One private JSON object per extension, kept in memory on its thread; `get` never waits on the disk.

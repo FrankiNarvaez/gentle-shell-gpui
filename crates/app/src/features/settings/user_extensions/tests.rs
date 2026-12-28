@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use super::UserExtensions;
 use crate::features::extensions::registry::{PackageState, Registry};
 use crate::features::extensions::saved::Reason;
-use crate::features::extensions::testing::{Scratch, hold, init, install, state, wait};
+use crate::features::extensions::testing::{
+    Scratch, enable_in_settings, hold, init, install, state, wait,
+};
 use crate::shared::themes;
 
 fn manifest(id: &str, extra: &str) -> String {
@@ -236,26 +238,47 @@ fn a_choice_setting_is_saved_and_reaches_the_extension(cx: &mut TestAppContext) 
     assert!(drawn(cx, "user-extension-setting-set-every:30 min"));
 }
 
-/// An extension whose thread didn't end after it was turned off shows as
-/// not stopped.
+/// With 17 enabled, the one past the limit shows as not started, and
+/// enabling it shows why it was refused; an extension whose thread didn't
+/// end after it was turned off shows as not stopped.
 #[gpui::test]
-fn a_thread_that_does_not_stop_shows_on_the_page(cx: &mut TestAppContext) {
-    let scratch = Scratch::new("page-not-stopped");
+fn the_limit_and_a_thread_that_does_not_stop_show_on_the_page(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("page-limit");
     let root = scratch.path();
-    install(root, "stuck", &manifest("stuck", ""), "");
+    let ids: Vec<String> = (1..=17).map(|n| format!("ext-{n:02}")).collect();
+    for id in &ids {
+        install(root, id, &manifest(id, ""), "");
+    }
+    let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+    enable_in_settings(root, &all);
     let (registry, _page, cx) = open(cx, root);
-    wait(cx, "found", |cx| state(&registry, "stuck", cx).is_some());
-    enable(&registry, "stuck", cx);
-    wait(cx, "running", |cx| {
-        state(&registry, "stuck", cx) == Some(PackageState::Running)
+    wait(cx, "16 running", |cx| {
+        state(&registry, "ext-16", cx) == Some(PackageState::Running)
+            && state(&registry, "ext-17", cx) == Some(PackageState::OverLimit)
     });
-    let _held = hold(&root.join("user-extension-data").join("stuck"));
-    click(cx, "user-extension-toggle-stuck");
+    wait(cx, "the chip", |cx| {
+        drawn(
+            cx,
+            "user-extension-state-ext-17:Not started: 16 already running",
+        )
+    });
+
+    click(cx, "user-extension-toggle-ext-17");
+    click(cx, "user-extension-confirm-enable-ext-17");
+    wait(cx, "the refusal", |cx| {
+        drawn(
+            cx,
+            "remote-error-detail:Not enabled: at most 16 extensions can run at once. Turn another one off first.",
+        )
+    });
+
+    let _held = hold(&root.join("user-extension-data").join("ext-01"));
+    click(cx, "user-extension-toggle-ext-01");
     cx.executor().advance_clock(STOP_WAIT);
     wait(cx, "the chip", |cx| {
         drawn(
             cx,
-            "user-extension-state-stuck:Not stopped: restart the app",
+            "user-extension-state-ext-01:Not stopped: restart the app",
         )
     });
 }
