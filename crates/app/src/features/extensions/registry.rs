@@ -39,15 +39,21 @@ pub(super) struct Dirs {
     pub packages: PathBuf,
     /// `<app data>/user-extension-data`: each extension's storage.
     pub data: PathBuf,
+    /// `<app data>/user-extension-data/.removed`: removed folders, moved
+    /// here to be deleted (no extension id starts with `.`). Emptied at
+    /// start.
+    pub removed: PathBuf,
     /// The app's `settings.json`.
     pub settings: PathBuf,
 }
 
 impl Dirs {
     pub fn new(root: &Path) -> Self {
+        let data = root.join("user-extension-data");
         Self {
             packages: root.join("user-extensions"),
-            data: root.join("user-extension-data"),
+            removed: data.join(".removed"),
+            data,
             settings: root.join("settings.json"),
         }
     }
@@ -83,11 +89,16 @@ struct Stopping {
 }
 
 /// What waits for an extension's thread to end.
-enum AfterEnd {
+#[derive(Default)]
+struct AfterEnd {
+    /// It was removed: its data folder, which the thread saves into as it
+    /// ends, is deleted then, before any start.
+    data: Option<PathBuf>,
+    /// Its package folder, when removing couldn't move it out of the
+    /// extensions folder: deleted where it is once the thread ends.
+    package: Option<PathBuf>,
     /// It was enabled again: a fresh runtime.
-    Start(Manifest, String),
-    /// It was removed: its package and data folders.
-    Delete(PathBuf, Option<PathBuf>),
+    start: Option<(Manifest, String)>,
 }
 
 /// The overlay on screen.
@@ -184,6 +195,8 @@ pub struct Registry {
     stopping: HashMap<String, Stopping>,
     /// Counts the stops.
     stops: u64,
+    /// Counts the folders moved aside to be deleted.
+    discards: u64,
     /// The extension whose last enabling the limit refused.
     refused: Option<String>,
     after_end: HashMap<String, AfterEnd>,
@@ -223,6 +236,15 @@ impl Registry {
         let saved = themes::read_key(&dirs.settings, saved::KEY)
             .map(|value| saved::from_json(&value))
             .unwrap_or_default();
+        // What an earlier run moved aside and didn't finish deleting.
+        let removed = dirs.removed.clone();
+        cx.background_executor()
+            .spawn(async move {
+                for entry in std::fs::read_dir(&removed).into_iter().flatten().flatten() {
+                    delete_now(&entry.path());
+                }
+            })
+            .detach();
         let (wake, woken) = async_channel::bounded(1);
         let (ended_tx, ended) = async_channel::unbounded();
         let pump = cx.spawn({
@@ -274,6 +296,7 @@ impl Registry {
             alive: HashSet::new(),
             stopping: HashMap::new(),
             stops: 0,
+            discards: 0,
             refused: None,
             after_end: HashMap::new(),
             last_logs: HashMap::new(),
@@ -401,8 +424,8 @@ impl Registry {
             entry.disabled = None;
             self.persist();
         }
-        if self.starting(id) {
-            self.after_end.remove(id);
+        if let Some(after) = self.after_end.get_mut(id) {
+            after.start = None;
         }
         self.stop(id, cx);
         self.changed(cx);
@@ -410,9 +433,12 @@ impl Registry {
 
     /// Removes package `folder`: stops it, forgets its saved state and
     /// deletes `<user-extensions>/<folder>` and, for a valid id,
-    /// `<user-extension-data>/<folder>` once its thread has ended. Refuses a
-    /// name that isn't one plain folder directly inside the extensions
-    /// folder. Asks nothing: confirming is the caller's.
+    /// `<user-extension-data>/<folder>` once its thread has ended. The
+    /// package leaves the extensions folder at once, so a package added
+    /// again under that name is a new one, never deleted for this removal;
+    /// enabling it waits for the thread and starts without this storage.
+    /// Refuses a name that isn't one plain folder directly inside the
+    /// extensions folder. Asks nothing: confirming is the caller's.
     pub fn remove(&mut self, folder: &str, cx: &mut Context<Self>) -> Result<(), String> {
         let mut parts = Path::new(folder).components();
         let plain = matches!(parts.next(), Some(Component::Normal(_)))
@@ -433,11 +459,17 @@ impl Registry {
         }
         self.packages.retain(|p| p.folder != folder);
         self.last_logs.remove(folder);
+        let package = self.discard(package, cx).err();
         if self.alive.contains(folder) {
-            self.after_end
-                .insert(folder.to_string(), AfterEnd::Delete(package, data));
+            let after = self.after_end.entry(folder.to_string()).or_default();
+            after.start = None;
+            after.data = data;
+            after.package = after.package.take().or(package);
         } else {
-            delete(package, data, cx);
+            if let Some(data) = data {
+                self.delete_data(data, cx);
+            }
+            delete(package, cx);
         }
         self.changed(cx);
         Ok(())
@@ -789,7 +821,52 @@ impl Registry {
 
     /// Whether extension `id` waits for its previous thread to end to start.
     fn starting(&self, id: &str) -> bool {
-        matches!(self.after_end.get(id), Some(AfterEnd::Start(..)))
+        self.after_end.get(id).is_some_and(|a| a.start.is_some())
+    }
+
+    /// Moves `dir` into the removal area at once and deletes it there, off
+    /// the UI thread: a folder made at `dir` afterwards is never the one
+    /// deleted. Nothing to do when it doesn't exist; `Err(dir)` when it
+    /// couldn't be moved (logged).
+    fn discard(&mut self, dir: PathBuf, cx: &mut App) -> Result<(), PathBuf> {
+        if std::fs::symlink_metadata(&dir).is_err() {
+            return Ok(());
+        }
+        self.discards += 1;
+        // Unique across runs: the start's cleanup of an earlier run's
+        // folders may not have finished.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        let aside = self
+            .dirs
+            .removed
+            .join(format!("{name}-{nanos}-{}", self.discards));
+        match std::fs::create_dir_all(&self.dirs.removed)
+            .and_then(|()| std::fs::rename(&dir, &aside))
+        {
+            Ok(()) => {
+                delete(Some(aside), cx);
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!(
+                    "gentle-shell-gpui: could not move {} aside to delete it: {err}",
+                    dir.display()
+                );
+                Err(dir)
+            }
+        }
+    }
+
+    /// Deletes a removed extension's data folder: moved aside at once, or,
+    /// when it can't be, deleted where it is before anything else runs, so
+    /// a start that follows never sees it.
+    fn delete_data(&mut self, data: PathBuf, cx: &mut App) {
+        if let Err(data) = self.discard(data, cx) {
+            delete_now(&data);
+        }
     }
 
     /// The extensions that count toward `ACTIVE_MAX`, each once: every one
@@ -799,7 +876,7 @@ impl Registry {
         let starting = self
             .after_end
             .iter()
-            .filter(|(_, after)| matches!(after, AfterEnd::Start(..)))
+            .filter(|(_, after)| after.start.is_some())
             .map(|(id, _)| id.as_str());
         self.alive
             .iter()
@@ -879,7 +956,7 @@ impl Registry {
     fn start(&mut self, manifest: Manifest, code: String, cx: &mut Context<Self>) {
         let id = manifest.id.clone();
         if self.alive.contains(&id) {
-            self.after_end.insert(id, AfterEnd::Start(manifest, code));
+            self.after_end.entry(id).or_default().start = Some((manifest, code));
             return;
         }
         let (wake, woken) = async_channel::bounded(1);
@@ -1008,13 +1085,15 @@ impl Registry {
                 }
                 self.changed(cx);
             }
-            match self.after_end.remove(&id) {
-                Some(AfterEnd::Start(manifest, code)) => {
+            if let Some(after) = self.after_end.remove(&id) {
+                if let Some(data) = after.data {
+                    self.delete_data(data, cx);
+                }
+                delete(after.package, cx);
+                if let Some((manifest, code)) = after.start {
                     self.start(manifest, code, cx);
                     self.changed(cx);
                 }
-                Some(AfterEnd::Delete(package, data)) => delete(package, data, cx),
-                None => {}
             }
         }
         let mut taken = Vec::new();
@@ -1174,22 +1253,26 @@ impl Registry {
     }
 }
 
-/// Deletes a removed package's folders, off the UI thread.
-fn delete(package: PathBuf, data: Option<PathBuf>, cx: &mut App) {
-    cx.background_executor()
-        .spawn(async move {
-            for dir in std::iter::once(package).chain(data) {
-                if let Err(err) = std::fs::remove_dir_all(&dir)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    eprintln!(
-                        "gentle-shell-gpui: could not delete {}: {err}",
-                        dir.display()
-                    );
-                }
-            }
-        })
-        .detach();
+/// Deletes folder `dir`, when there is one, off the UI thread.
+fn delete(dir: Option<PathBuf>, cx: &mut App) {
+    if let Some(dir) = dir {
+        cx.background_executor()
+            .spawn(async move { delete_now(&dir) })
+            .detach();
+    }
+}
+
+/// Deletes folder `dir` (a link, not what it points to); one that isn't
+/// there is fine.
+fn delete_now(dir: &Path) {
+    if let Err(err) = std::fs::remove_dir_all(dir)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "gentle-shell-gpui: could not delete {}: {err}",
+            dir.display()
+        );
+    }
 }
 
 #[cfg(test)]

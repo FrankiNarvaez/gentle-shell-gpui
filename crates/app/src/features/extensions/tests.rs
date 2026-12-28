@@ -504,11 +504,11 @@ fn disabling_while_a_start_waits_for_a_stuck_thread_cancels_the_start(cx: &mut T
     );
 }
 
-/// Removing an extension whose thread doesn't end keeps its package and
-/// storage while the thread lives (listed again, it shows as not stopped);
-/// they are deleted once it ends.
+/// Removing an extension whose thread doesn't end takes its package out of
+/// the extensions folder at once (not listed again) and keeps its storage
+/// while the thread lives; the storage is deleted once it ends.
 #[gpui::test]
-fn removing_a_thread_that_does_not_stop_keeps_its_files_while_it_lives(cx: &mut TestAppContext) {
+fn removing_a_thread_that_does_not_stop_keeps_its_storage_while_it_lives(cx: &mut TestAppContext) {
     let scratch = Scratch::new("host-not-stopped-remove");
     let root = scratch.path();
     let package = install(
@@ -528,21 +528,145 @@ fn removing_a_thread_that_does_not_stop_keeps_its_files_while_it_lives(cx: &mut 
     let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("gone", cx)));
     assert_eq!(removed, Ok(()));
     assert_eq!(saved(root, "gone"), Value::Null);
+    assert!(!package.exists());
     // A deletion would run on the app's tasks, which `draw` runs.
     cx.executor().advance_clock(STOP_WAIT);
     draw(cx);
-    assert!(package.exists() && data.join("storage.json").exists());
+    assert!(data.join("storage.json").exists());
     cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
-    wait_state(&registry, "gone", "listed as not stopped", cx, |s| {
-        *s == PackageState::NotStopped
-    });
-    logged(&registry, "gone", NOT_STOPPED_LINE, cx);
-    assert!(package.exists() && data.join("storage.json").exists());
+    draw(cx);
+    assert!(view(&registry, "gone", cx).is_none());
+    assert_eq!(live(&registry, cx), 1);
+    assert!(data.join("storage.json").exists());
 
     drop(held);
     wait(cx, "both folders deleted", |_| {
         !package.exists() && !data.exists()
     });
+}
+
+/// A package added again under the name of one removed while its thread
+/// lives is a new package: listed (as not stopped while that thread
+/// lives), and kept when the thread ends; only the removed one's storage is
+/// deleted.
+#[gpui::test]
+fn a_package_added_again_after_removing_is_not_deleted_when_the_old_thread_ends(
+    cx: &mut TestAppContext,
+) {
+    let scratch = Scratch::new("host-remove-readd");
+    let root = scratch.path();
+    let package = install(root, "gone", &manifest("gone", ""), "gentle.log('old');");
+    let data = root.join("user-extension-data").join("gone");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("storage.json"), r#"{"n":1}"#).unwrap();
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "gone", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "gone", cx);
+
+    let held = hold(&data);
+    let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("gone", cx)));
+    assert_eq!(removed, Ok(()));
+    install(root, "gone", &manifest("gone", ""), "gentle.log('new');");
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
+    cx.executor().advance_clock(STOP_WAIT);
+    wait_state(&registry, "gone", "listed as not stopped", cx, |s| {
+        *s == PackageState::NotStopped
+    });
+    assert!(data.join("storage.json").exists());
+
+    drop(held);
+    wait(cx, "the old thread ended and its storage deleted", |cx| {
+        live(&registry, cx) == 0 && !data.exists()
+    });
+    assert_eq!(
+        std::fs::read_to_string(package.join("main.js")).unwrap(),
+        "gentle.log('new');"
+    );
+    assert_eq!(state(&registry, "gone", cx), Some(PackageState::Off));
+}
+
+/// Enabling a package added again while the removed one's thread lives
+/// waits for that thread, then starts with empty storage: the removed
+/// one's is deleted first, never inherited.
+#[gpui::test]
+fn a_package_added_again_and_enabled_starts_without_the_removed_storage(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-remove-readd-enable");
+    let root = scratch.path();
+    let package = install(root, "gone", &manifest("gone", ""), "gentle.log('old');");
+    let data = root.join("user-extension-data").join("gone");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("storage.json"), r#"{"n":1}"#).unwrap();
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "gone", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "gone", cx);
+
+    let held = hold(&data);
+    let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("gone", cx)));
+    assert_eq!(removed, Ok(()));
+    let code = "gentle.log('n ' + JSON.stringify(gentle.storage.get('n') ?? null));";
+    install(root, "gone", &manifest("gone", ""), code);
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
+    wait_state(&registry, "gone", "listed", cx, |_| true);
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("gone", cx)));
+    wait(cx, "enabled", |_| {
+        saved(root, "gone")["enabled"] == json!(true)
+    });
+    // It waits for the old thread, which still holds the old storage.
+    assert_eq!(live(&registry, cx), 1);
+    assert!(data.join("storage.json").exists());
+
+    drop(held);
+    logged(&registry, "gone", "n null", cx);
+    assert_eq!(state(&registry, "gone", cx), Some(PackageState::Running));
+    assert!(package.join("main.js").exists());
+}
+
+/// When a removed package can't be moved aside, removing works as it did
+/// before: the package stays in its folder while its thread lives, and both
+/// folders are deleted where they are once it ends.
+#[gpui::test]
+fn a_package_that_cannot_be_moved_aside_is_deleted_in_place_once_its_thread_ends(
+    cx: &mut TestAppContext,
+) {
+    let scratch = Scratch::new("host-remove-in-place");
+    let root = scratch.path();
+    let package = install(root, "gone", &manifest("gone", ""), "gentle.log('old');");
+    let data = root.join("user-extension-data").join("gone");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("storage.json"), r#"{"n":1}"#).unwrap();
+    // A file where the removal area goes: nothing can be moved into it.
+    std::fs::write(root.join("user-extension-data").join(".removed"), "").unwrap();
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "gone", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "gone", cx);
+
+    let held = hold(&data);
+    let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("gone", cx)));
+    assert_eq!(removed, Ok(()));
+    draw(cx);
+    assert!(package.join("main.js").exists() && data.join("storage.json").exists());
+
+    drop(held);
+    wait(cx, "both folders deleted", |_| {
+        !package.exists() && !data.exists()
+    });
+}
+
+/// What an earlier run moved aside to delete and didn't finish deleting is
+/// deleted at start; the extensions' storage stays.
+#[gpui::test]
+fn leftovers_of_removing_are_deleted_at_start(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-removed-leftovers");
+    let root = scratch.path();
+    let data = root.join("user-extension-data");
+    let leftover = data.join(".removed").join("gone-1");
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::write(leftover.join("storage.json"), "{}").unwrap();
+    std::fs::create_dir_all(data.join("keep")).unwrap();
+    std::fs::write(data.join("keep").join("storage.json"), "{}").unwrap();
+    let (_registry, cx) = setup(cx, root);
+    wait(cx, "the leftover deleted", |_| !leftover.exists());
+    assert!(data.join("keep").join("storage.json").exists());
 }
 
 /// Packages `ext-01`, `ext-02`… in data folder `root`: each logs `started`
