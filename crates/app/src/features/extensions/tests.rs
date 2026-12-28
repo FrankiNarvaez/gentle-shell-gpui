@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use gentle_core::extensions::NoticeKey;
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render,
     Styled as _, TestAppContext, VisualTestContext, Window, div,
@@ -1323,6 +1324,82 @@ fn escape_closes_the_center_notice(cx: &mut TestAppContext) {
         cx.debug_bounds("ext-notice-mid-big").is_none()
     });
     logged(&registry, "mid", "dismissed big", cx);
+}
+
+/// What the person does on a notice names the publication they acted on: an
+/// event for one the extension replaced meanwhile never reaches it, a click
+/// on a card already replaced leaves the new notice alone, and acting on the
+/// new one arrives.
+#[gpui::test]
+fn events_name_the_publication_of_the_notice_acted_on(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-revisions");
+    let root = scratch.path();
+    let commands = r#", "commands": [
+        { "id": "replace", "title": "Replace" }, { "id": "mark", "title": "Mark" }
+    ]"#;
+    let code = "
+        const post = body => ['n', 'm'].forEach(id => gentle.notify({
+            id, title: id, body, actions: [{ id: 'ok', label: 'OK' }] }));
+        let marks = 0;
+        gentle.on('command', e => e.id === 'mark' ? gentle.log('mark ' + ++marks) : post('new'));
+        gentle.on('action', e => gentle.log('action ' + e.notice));
+        gentle.on('dismissed', e => gentle.log('dismissed ' + e.notice));
+        post('old');";
+    install(root, "rev", &manifest("rev", commands), code);
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "rev", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "rev", cx);
+    wait(cx, "the notices", |cx| {
+        corner_bodies(&registry, cx) == ["old", "old"]
+    });
+    let (n, m) = (NoticeKey::new("rev", "n"), NoticeKey::new("rev", "m"));
+    let revisions = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let notices = &registry.read(cx).notices;
+            [&n, &m].map(|key| notices.revision(key).unwrap())
+        })
+    };
+    let act = |[n_revision, m_revision]: [u64; 2], cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            registry.update(cx, |r, cx| {
+                r.choose(&n, n_revision, "ok", cx);
+                r.dismiss(&m, m_revision, cx);
+            });
+            super::run_command("rev", "mark", cx);
+        });
+    };
+
+    // Acted on while the command that replaces both waits ahead.
+    let old = revisions(cx);
+    cx.update(|_, cx| super::run_command("rev", "replace", cx));
+    act(old, cx);
+    logged(&registry, "rev", "mark 1", cx);
+    wait(cx, "the new notices", |cx| {
+        corner_bodies(&registry, cx) == ["new", "new"]
+    });
+    assert_eq!(view(&registry, "rev", cx).unwrap().logs, ["mark 1"]);
+
+    // Acted on a card drawn before its replacement came.
+    assert_ne!(revisions(cx), old);
+    act(old, cx);
+    logged(&registry, "rev", "mark 2", cx);
+    assert_eq!(corner_bodies(&registry, cx), ["new", "new"]);
+    assert_eq!(
+        view(&registry, "rev", cx).unwrap().logs,
+        ["mark 1", "mark 2"]
+    );
+
+    // The new ones, through their cards.
+    draw(cx);
+    for (button, line) in [
+        ("ext-notice-rev-n-action-ok", "action n"),
+        ("ext-notice-rev-m-close", "dismissed m"),
+    ] {
+        let button = cx.debug_bounds(button).unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        logged(&registry, "rev", line, cx);
+    }
+    assert!(corner_bodies(&registry, cx).is_empty());
 }
 
 const PLAYER: &str = "

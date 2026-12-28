@@ -209,6 +209,9 @@ impl NoticeKey {
 pub struct Entry {
     pub key: NoticeKey,
     pub notice: Notice,
+    /// Which publication of the id this is, as the caller of
+    /// [`NoticeQueue::post`] numbered it: events about the notice carry it.
+    pub revision: u64,
     /// Posting order: finds an extension's oldest. A replacement with the
     /// same placement keeps it; moving to another placement counts as a
     /// new posting.
@@ -307,11 +310,17 @@ impl Default for NoticeQueue {
 }
 
 impl NoticeQueue {
-    /// Post `notice` as `extension`'s `id`. An existing notice with that
+    /// Post `notice` as publication `revision` of `extension`'s `id`. An existing notice with that
     /// key and placement is replaced where it stands (visible or waiting);
     /// with another placement it moves. Returns the notices that became
     /// visible, a replaced visible one included (its timeout restarts).
-    pub fn post(&mut self, extension: &str, id: &str, notice: Notice) -> Vec<NoticeKey> {
+    pub fn post(
+        &mut self,
+        extension: &str,
+        id: &str,
+        revision: u64,
+        notice: Notice,
+    ) -> Vec<NoticeKey> {
         let key = NoticeKey::new(extension, id);
         let mut moved_from = None;
         for placement in [Placement::Center, Placement::Corner] {
@@ -321,6 +330,7 @@ impl NoticeQueue {
             };
             if entry.notice.placement == notice.placement {
                 entry.notice = notice;
+                entry.revision = revision;
                 return if visible { vec![key] } else { Vec::new() };
             }
             lane.take(&key);
@@ -331,6 +341,7 @@ impl NoticeQueue {
         let entry = Entry {
             key: key.clone(),
             notice,
+            revision,
             seq: self.next_seq,
         };
         let lane = self.lane_mut(entry.notice.placement);
@@ -382,6 +393,15 @@ impl NoticeQueue {
             shown.extend(self.promote(placement));
         }
         shown
+    }
+
+    /// The revision of `key`'s notice, visible or waiting.
+    pub fn revision(&self, key: &NoticeKey) -> Option<u64> {
+        [&self.center, &self.corner]
+            .into_iter()
+            .flat_map(|lane| lane.visible.iter().chain(&lane.waiting))
+            .find(|e| e.key == *key)
+            .map(|e| e.revision)
     }
 
     pub fn center(&self) -> Option<&Entry> {
@@ -480,24 +500,42 @@ mod tests {
     fn the_same_extension_and_id_replace_in_place() {
         let mut q = NoticeQueue::default();
         for id in ["a", "b", "c", "d", "e"] {
-            q.post("x", id, corner(id));
+            q.post("x", id, 0, corner(id));
         }
-        assert_eq!(q.post("x", "b", corner("B")), vec![key("x", "b")]);
+        assert_eq!(q.post("x", "b", 0, corner("B")), vec![key("x", "b")]);
         assert_eq!(titles(q.corners()), ["a", "B", "c"]);
         // A waiting one is replaced where it waits, without showing.
-        assert_eq!(q.post("x", "d", corner("D")), vec![]);
+        assert_eq!(q.post("x", "d", 0, corner("D")), vec![]);
         assert_eq!(titles(q.waiting(Placement::Corner)), ["D", "e"]);
         // Another extension's "b" is a different notice.
-        q.post("y", "b", corner("yb"));
+        q.post("y", "b", 0, corner("yb"));
         assert_eq!(titles(q.waiting(Placement::Corner)), ["D", "e", "yb"]);
+    }
+
+    /// A notice keeps the revision it was posted with, shown, waiting or
+    /// moved; replacing it brings the new one, and closing it ends it.
+    #[test]
+    fn a_notice_has_the_revision_of_its_latest_posting() {
+        let mut q = NoticeQueue::default();
+        for (revision, id) in (1..).zip(["a", "b", "c", "d"]) {
+            q.post("x", id, revision, corner(id));
+        }
+        let revisions = |q: &NoticeQueue| ["a", "b", "c", "d"].map(|id| q.revision(&key("x", id)));
+        assert_eq!(revisions(&q), [Some(1), Some(2), Some(3), Some(4)]);
+        q.post("x", "a", 5, corner("A"));
+        q.post("x", "d", 6, corner("D"));
+        q.post("x", "b", 7, center("B"));
+        assert_eq!(revisions(&q), [Some(5), Some(7), Some(3), Some(6)]);
+        assert_eq!(q.close("x", "a").unwrap().entry.revision, 5);
+        assert_eq!(revisions(&q), [None, Some(7), Some(3), Some(6)]);
     }
 
     #[test]
     fn one_center_notice_shows_and_the_rest_wait_in_order() {
         let mut q = NoticeQueue::default();
-        assert_eq!(q.post("x", "one", center("1")), vec![key("x", "one")]);
-        assert_eq!(q.post("x", "two", center("2")), vec![]);
-        assert_eq!(q.post("y", "three", center("3")), vec![]);
+        assert_eq!(q.post("x", "one", 0, center("1")), vec![key("x", "one")]);
+        assert_eq!(q.post("x", "two", 0, center("2")), vec![]);
+        assert_eq!(q.post("y", "three", 0, center("3")), vec![]);
         assert_eq!(q.center().map(|e| e.notice.title.as_str()), Some("1"));
         assert_eq!(titles(q.waiting(Placement::Center)), ["2", "3"]);
         let closed = q.close("x", "one").unwrap();
@@ -511,17 +549,17 @@ mod tests {
     fn a_fourth_corner_notice_waits_until_one_closes() {
         let mut q = NoticeQueue::default();
         for id in ["a", "b", "c"] {
-            assert_eq!(q.post("x", id, corner(id)), vec![key("x", id)]);
+            assert_eq!(q.post("x", id, 0, corner(id)), vec![key("x", id)]);
         }
-        assert_eq!(q.post("x", "d", corner("d")), vec![]);
+        assert_eq!(q.post("x", "d", 0, corner("d")), vec![]);
         assert_eq!(titles(q.corners()), ["a", "b", "c"]);
         // A center notice doesn't take a corner slot.
-        assert_eq!(q.post("x", "m", center("m")), vec![key("x", "m")]);
+        assert_eq!(q.post("x", "m", 0, center("m")), vec![key("x", "m")]);
         let closed = q.close("x", "b").unwrap();
         assert_eq!(closed.shown, vec![key("x", "d")]);
         assert_eq!(titles(q.corners()), ["a", "c", "d"]);
         // Closing a waiting one frees nothing; closing what's not there is None.
-        q.post("x", "e", corner("e"));
+        q.post("x", "e", 0, corner("e"));
         let waiting = q.close("x", "e").unwrap();
         assert!(!waiting.was_visible && waiting.shown.is_empty());
         assert_eq!(q.close("x", "e"), None);
@@ -531,9 +569,9 @@ mod tests {
     fn a_freed_corner_goes_to_the_extension_showing_the_fewest() {
         let mut q = NoticeQueue::default();
         for id in ["a", "b", "c", "d"] {
-            q.post("x", id, corner(id));
+            q.post("x", id, 0, corner(id));
         }
-        q.post("y", "e", corner("e"));
+        q.post("y", "e", 0, corner("e"));
         // x's "d" waited first, but x already shows two.
         assert_eq!(q.close("x", "a").unwrap().shown, vec![key("y", "e")]);
         assert_eq!(q.close("x", "b").unwrap().shown, vec![key("x", "d")]);
@@ -543,12 +581,12 @@ mod tests {
     #[test]
     fn a_freed_corner_counts_what_each_extension_shows_in_the_center_too() {
         let mut q = NoticeQueue::default();
-        q.post("a", "m", center("am"));
-        q.post("b", "b1", corner("b1"));
-        q.post("c", "c1", corner("c1"));
-        q.post("c", "c2", corner("c2"));
-        q.post("b", "b2", corner("b2"));
-        q.post("a", "a1", corner("a1"));
+        q.post("a", "m", 0, center("am"));
+        q.post("b", "b1", 0, corner("b1"));
+        q.post("c", "c1", 0, corner("c1"));
+        q.post("c", "c2", 0, corner("c2"));
+        q.post("b", "b2", 0, corner("b2"));
+        q.post("a", "a1", 0, corner("a1"));
         // a and b each show one notice; b's waited first.
         assert_eq!(q.close("c", "c1").unwrap().shown, vec![key("b", "b2")]);
         assert_eq!(titles(q.corners()), ["b1", "c2", "b2"]);
@@ -557,14 +595,14 @@ mod tests {
     #[test]
     fn a_moved_notice_counts_in_its_new_placement_when_its_old_slot_frees() {
         let mut q = NoticeQueue::default();
-        q.post("a", "x", corner("x"));
-        q.post("b", "b1", corner("b1"));
-        q.post("c", "c1", corner("c1"));
-        q.post("b", "b2", corner("b2"));
-        q.post("a", "a2", corner("a2"));
+        q.post("a", "x", 0, corner("x"));
+        q.post("b", "b1", 0, corner("b1"));
+        q.post("c", "c1", 0, corner("c1"));
+        q.post("b", "b2", 0, corner("b2"));
+        q.post("a", "a2", 0, corner("a2"));
         // Once x shows in the center, a and b each show one; b's waited first.
         assert_eq!(
-            q.post("a", "x", center("X")),
+            q.post("a", "x", 0, center("X")),
             vec![key("b", "b2"), key("a", "x")]
         );
         assert_eq!(titles(q.corners()), ["b1", "c1", "b2"]);
@@ -575,10 +613,10 @@ mod tests {
     fn a_new_placement_moves_the_notice() {
         let mut q = NoticeQueue::default();
         for id in ["a", "b", "c", "d"] {
-            q.post("x", id, corner(id));
+            q.post("x", id, 0, corner(id));
         }
         assert_eq!(
-            q.post("x", "a", center("A")),
+            q.post("x", "a", 0, center("A")),
             vec![key("x", "d"), key("x", "a")]
         );
         assert_eq!(titles(q.corners()), ["b", "c", "d"]);
@@ -588,12 +626,12 @@ mod tests {
     #[test]
     fn removing_an_extension_drops_its_notices_and_promotes_others() {
         let mut q = NoticeQueue::default();
-        q.post("x", "m", center("xm"));
-        q.post("y", "m", center("ym"));
+        q.post("x", "m", 0, center("xm"));
+        q.post("y", "m", 0, center("ym"));
         for id in ["a", "b", "c", "d"] {
-            q.post("x", id, corner(id));
+            q.post("x", id, 0, corner(id));
         }
-        q.post("y", "e", corner("e"));
+        q.post("y", "e", 0, corner("e"));
         assert_eq!(q.remove_extension("x"), vec![key("y", "m"), key("y", "e")]);
         assert_eq!(q.center().map(|e| e.notice.title.as_str()), Some("ym"));
         assert_eq!(titles(q.corners()), ["e"]);
@@ -604,13 +642,13 @@ mod tests {
     fn an_extension_keeps_at_most_8_waiting_and_loses_its_oldest() {
         let mut q = NoticeQueue::default();
         for id in ["a", "b", "c"] {
-            q.post("y", id, corner(id));
+            q.post("y", id, 0, corner(id));
         }
-        q.post("y", "keep", corner("keep"));
-        q.post("x", "m", center("m"));
-        q.post("x", "w0", center("w0"));
+        q.post("y", "keep", 0, corner("keep"));
+        q.post("x", "m", 0, center("m"));
+        q.post("x", "w0", 0, center("w0"));
         for i in 1..9 {
-            q.post("x", &format!("w{i}"), corner(&format!("w{i}")));
+            q.post("x", &format!("w{i}"), 0, corner(&format!("w{i}")));
         }
         // x has 9 waiting (1 center, 8 corner): its oldest, the center w0, goes.
         assert_eq!(q.waiting(Placement::Center).count(), 0);
@@ -618,7 +656,7 @@ mod tests {
             titles(q.waiting(Placement::Corner)),
             ["keep", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8"]
         );
-        q.post("x", "w9", corner("w9"));
+        q.post("x", "w9", 0, corner("w9"));
         assert_eq!(
             titles(q.waiting(Placement::Corner)),
             ["keep", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9"]
