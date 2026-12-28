@@ -2,11 +2,12 @@
 //! QuickJS, real files in temporary folders.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gentle_core::extensions::budget::{DRAW, HANDLER, SHARE_WINDOW};
+use gentle_core::extensions::log::LOG_LINE_MAX;
 use gentle_core::extensions::{Budget, DisableReason, Fatal, LogRing, Manifest, Placement};
 use serde_json::{Map, Value, json};
 
@@ -119,6 +120,23 @@ impl Running {
             self.seen.extend(self.ext.take(64));
             std::thread::sleep(2 * MS);
         }
+    }
+
+    /// The revision notice `id` titled `title` came with.
+    fn revision(&mut self, id: &str, title: &str) -> u64 {
+        let mut found = None;
+        self.until(title, 2000 * MS, |seen| {
+            found = seen.iter().find_map(|o| match o {
+                Output::Notice {
+                    id: i,
+                    revision,
+                    notice,
+                } if i == id && notice.title == title => Some(*revision),
+                _ => None,
+            });
+            found.is_some()
+        });
+        found.unwrap()
     }
 
     fn ended_within(&self, timeout: Duration) -> Duration {
@@ -324,9 +342,10 @@ fn tampering_and_malformed_operations_only_reach_the_log() {
         gentle.log('done');
     "#;
     let mut run = start(code, dir.path());
-    run.logged("done", 2000 * MS);
-    std::thread::sleep(50 * MS);
-    run.seen.extend(run.ext.take(256));
+    // The last output, so every one before it was taken too.
+    run.until("done", 2000 * MS, |seen| {
+        seen.contains(&Output::Log("done".to_string()))
+    });
     let logs = run.ext.logs();
     assert!(
         run.seen.iter().all(|o| matches!(o, Output::Log(_))),
@@ -416,6 +435,26 @@ fn hostile_kit_buffers_and_counters_only_reject_the_frame() {
     }
 }
 
+/// A long line is cut before it is queued, and what waits in the queue
+/// doesn't hold on to the memory of the whole line.
+#[test]
+fn a_long_log_line_keeps_only_its_prefix_in_memory() {
+    let host = Host::new(Instant::now(), Map::new());
+    let engine = Engine::new(host, Arc::new(AtomicBool::new(false))).unwrap();
+    let code = "gentle.log('x'.repeat(1024 * 1024));";
+    assert_eq!(engine.load(code, &Map::new(), "en"), Ended::Done);
+    let host = engine.host.borrow();
+    let [Op::Log(line)] = &host.effects[..] else {
+        panic!("{} effects", host.effects.len());
+    };
+    assert!(
+        *line == format!("{}…", "x".repeat(LOG_LINE_MAX)),
+        "{}",
+        line.len()
+    );
+    assert!(line.capacity() < 4 * 1024, "holds {}", line.capacity());
+}
+
 #[test]
 fn notice_spam_stays_bounded_and_take_returns_what_it_asks() {
     let dir = Scratch::new("spam");
@@ -433,7 +472,7 @@ fn notice_spam_stays_bounded_and_take_returns_what_it_asks() {
     let taken = run.ext.take(16);
     assert_eq!(taken.len(), 16);
     assert!(
-        matches!(&taken[0], Output::Notice { id, notice } if id == "n0" && notice.placement == Placement::Corner)
+        matches!(&taken[0], Output::Notice { id, notice, .. } if id == "n0" && notice.placement == Placement::Corner)
     );
     run.logged("dropped 9744 notices", 2000 * MS);
 }
@@ -622,6 +661,10 @@ fn a_canvas_held_still_draws_one_still_frame() {
         height: 80.,
         moving: false,
     });
+    wait_for("the frame of the new size", || {
+        run.ext.frame().is_some_and(|f| f.size == (120., 80.))
+    });
+    // Time enough for a frame too many to show.
     std::thread::sleep(300 * MS);
     let logs = run.ext.logs();
     assert_eq!(
@@ -772,12 +815,16 @@ fn events_settings_language_and_uptime_reach_the_extension() {
     );
     run.logged(r#"start {"every":20} en true"#, 2000 * MS);
     run.ext.send(Input::Command { id: "show".into() });
+    let revision = run.revision("hello", "Hi show");
     run.ext.send(Input::Action {
         notice: "hello".into(),
+        revision,
         action: "ok".into(),
     });
+    // The extension closed it meanwhile, but nothing replaced it.
     run.ext.send(Input::Dismissed {
         notice: "hello".into(),
+        revision,
     });
     let changed: Map<String, Value> = [("every".to_string(), json!(30))].into_iter().collect();
     run.ext.send(Input::Settings(changed));
@@ -791,7 +838,7 @@ fn events_settings_language_and_uptime_reach_the_extension() {
         run.logged(line, 2000 * MS);
     }
     run.until("notice", 2000 * MS, |seen| {
-        seen.iter().any(|o| matches!(o, Output::Notice { id, notice } if id == "hello" && notice.title == "Hi show"))
+        seen.iter().any(|o| matches!(o, Output::Notice { id, notice, .. } if id == "hello" && notice.title == "Hi show"))
             && seen.contains(&Output::CloseNotice { id: "hello".into() })
     });
 }
@@ -946,7 +993,7 @@ fn a_notice_whose_json_is_over_64_kib_is_rejected_and_long_text_is_cut() {
         .seen
         .iter()
         .filter_map(|o| match o {
-            Output::Notice { id, notice } => Some((id, notice.body.chars().count())),
+            Output::Notice { id, notice, .. } => Some((id, notice.body.chars().count())),
             _ => None,
         })
         .collect();
@@ -1136,24 +1183,45 @@ fn a_slow_paint_paces_the_next_frames() {
     assert!(frames <= 4, "{frames} frames");
 }
 
-/// Fills the output queue at load (255 lines and a play), then a timer's
-/// line waits for room: the thread sits in the output wait.
+/// Fills the output queue at load (255 lines and a play), then a command's
+/// line has to wait for room.
 const WAITING_FOR_ROOM: &str = "
     gentle.canvas.draw(g => g.rect(0, 0, 10, 10, '#fff'));
     gentle.overlay.play(60000);
-    for (let i = 0; i < 255; i++) gentle.log('fill ' + i);
-    gentle.after(10, () => gentle.log('waiting'));";
+    gentle.on('command', () => gentle.log('waiting'));
+    for (let i = 0; i < 255; i++) gentle.log('fill ' + i);";
+
+/// Where the thread passes each time it is about to park for room in the
+/// output queue, having seen no stop. A test holding `gate` holds it there.
+#[derive(Default)]
+pub(super) struct OutputWait {
+    passes: AtomicUsize,
+    gate: Mutex<()>,
+}
+
+impl OutputWait {
+    pub(super) fn pass(&self) {
+        self.passes.fetch_add(1, Ordering::SeqCst);
+        drop(lock(&self.gate));
+    }
+
+    fn passes(&self) -> usize {
+        self.passes.load(Ordering::SeqCst)
+    }
+}
 
 impl Running {
-    /// Until the thread waits for room for its `waiting` line, taking nothing.
-    fn waiting_for_room(&self) {
-        let started = Instant::now();
-        while !self.ext.logs().iter().any(|l| l == "waiting") {
-            assert!(started.elapsed() < 2000 * MS, "{:?}", self.ext.logs());
-            std::thread::sleep(2 * MS);
-        }
-        std::thread::sleep(50 * MS);
-        assert_eq!(self.ext.outputs.len(), OUTPUT_QUEUE);
+    /// Has the thread wait for room, taking nothing, and holds it there: it
+    /// parks once the returned gate is dropped, so whatever is sent before
+    /// that reaches it inside the wait.
+    fn waiting_for_room(&self) -> MutexGuard<'_, ()> {
+        wait_for("a full queue", || self.ext.outputs.len() == OUTPUT_QUEUE);
+        let wait = &self.ext.shared.output_wait;
+        assert_eq!(wait.passes(), 0);
+        let gate = lock(&wait.gate);
+        self.ext.send(Input::Command { id: "wait".into() });
+        wait_for("the output wait", || wait.passes() == 1);
+        gate
     }
 }
 
@@ -1161,8 +1229,9 @@ impl Running {
 fn stop_ends_the_thread_while_it_waits_for_room() {
     let dir = Scratch::new("stop-waiting");
     let run = start(WAITING_FOR_ROOM, dir.path());
-    run.waiting_for_room();
+    let gate = run.waiting_for_room();
     run.ext.stop();
+    drop(gate);
     run.ended_within(1000 * MS);
 }
 
@@ -1170,48 +1239,48 @@ fn stop_ends_the_thread_while_it_waits_for_room() {
 fn a_canvas_sent_while_it_waits_for_room_is_drawn() {
     let dir = Scratch::new("canvas-waiting");
     let run = start(WAITING_FOR_ROOM, dir.path());
-    run.waiting_for_room();
+    let gate = run.waiting_for_room();
     run.ext.send(Input::Canvas {
         width: 100.,
         height: 80.,
         moving: false,
     });
-    std::thread::sleep(50 * MS);
+    drop(gate);
+    // The canvas's wake went to the wait, which found no room and goes on.
+    wait_for("the wait to go on", || {
+        run.ext.shared.output_wait.passes() == 2
+    });
+    assert!(run.ext.frame().is_none());
     let _ = run.ext.take(OUTPUT_QUEUE);
-    let started = Instant::now();
-    while run.ext.frame().is_none() {
-        assert!(started.elapsed() < 1000 * MS, "{:?}", run.ext.logs());
-        std::thread::sleep(2 * MS);
-    }
+    wait_for("the frame", || run.ext.frame().is_some());
 }
 
+/// New settings and a new language wait together; the settings handler
+/// disables the extension, so the language never reaches it.
 #[test]
 fn nothing_runs_after_a_settings_call_disables_the_extension() {
     let dir = Scratch::new("settings-disables");
-    // Busy loading for 200 ms, so the settings and the language wait together.
     let code = "
         gentle.on('settings', () => { new Array(1e9).fill(1); });
-        gentle.on('language', () => gentle.log('language ran'));
-        const s = gentle.uptime(); while (gentle.uptime() - s < 200) {}";
-    let mut run = start(code, dir.path());
-    run.ext.send(Input::Settings(Map::new()));
-    run.ext.send(Input::Language("es".into()));
-    assert_eq!(
-        run.disabled(5000 * MS),
-        DisableReason::Fatal(Fatal::OutOfMemory)
-    );
-    run.ended_within(1000 * MS);
-    run.seen.extend(run.ext.take(OUTPUT_QUEUE));
-    assert!(
-        matches!(run.seen.last(), Some(Output::Disabled(_))),
-        "{:?}",
-        run.seen
-    );
-    assert!(
-        !run.ext.logs().iter().any(|l| l == "language ran"),
-        "{:?}",
-        run.ext.logs()
-    );
+        gentle.on('language', () => gentle.log('language ran'));";
+    with_worker(code, dir.path(), |worker, shared| {
+        {
+            let mut latest = lock(&shared.latest);
+            latest.settings = Some(Map::new());
+            latest.language = Some("es".into());
+        }
+        worker.step(worker.now());
+        assert!(worker.disabled);
+        assert!(lock(&shared.latest).settings.is_none());
+        let outputs: Vec<Output> =
+            std::iter::from_fn(|| worker.outbox.rx.try_recv().ok()).collect();
+        assert_eq!(
+            outputs,
+            [Output::Disabled(DisableReason::Fatal(Fatal::OutOfMemory))]
+        );
+        let logs: Vec<String> = lock(&shared.logs).lines().map(str::to_string).collect();
+        assert!(!logs.iter().any(|l| l == "language ran"), "{logs:?}");
+    });
 }
 
 /// A worker run by the test itself, one turn at a time, with `code` loaded.
@@ -1221,6 +1290,7 @@ fn with_worker(code: &str, dir: &Path, test: impl FnOnce(&mut Worker, &Shared)) 
         frame: std::sync::Mutex::new(None),
         logs: std::sync::Mutex::new(LogRing::default()),
         latest: std::sync::Mutex::new(Latest::default()),
+        output_wait: OutputWait::default(),
     });
     let (tx, rx) = async_channel::bounded(OUTPUT_QUEUE);
     let (wake, _woken) = async_channel::bounded(1);
@@ -1444,4 +1514,157 @@ fn frame_numbers_up_to_1e12_are_drawn_and_just_past_are_not() {
     ] {
         assert!(drawn(bad).is_err(), "{bad}");
     }
+}
+
+/// Publishes `n` and `m` at load and again on `replace`; logs its events.
+const REPLACES_NOTICES: &str = "
+    const both = title => ['n', 'm'].forEach(id => gentle.notify({ id, title }));
+    gentle.on('command', e => {
+        if (e.id === 'replace') both('new');
+        else if (e.id === 'fill') for (let i = 0; i < 256; i++) gentle.log('fill');
+        else gentle.log(e.id);
+    });
+    gentle.on('action', e => gentle.log('action ' + e.notice));
+    gentle.on('dismissed', e => gentle.log('dismissed ' + e.notice));
+    both('old');";
+
+/// Events for a notice that a command ahead of them in the queue replaces
+/// are dropped; those for the new one arrive.
+#[test]
+fn events_for_a_notice_replaced_before_they_run_are_dropped() {
+    let dir = Scratch::new("stale-events");
+    let mut run = start(REPLACES_NOTICES, dir.path());
+    let old_n = run.revision("n", "old");
+    let old_m = run.revision("m", "old");
+    let command = |id: &str| Input::Command { id: id.into() };
+    let action = |revision| Input::Action {
+        notice: "n".into(),
+        revision,
+        action: "ok".into(),
+    };
+    let gate = lock(&run.ext.shared.logs);
+    run.ext.send(command("gate"));
+    wait_for("gate taken", || run.ext.events.is_empty());
+    run.ext.send(command("replace"));
+    run.ext.send(action(old_n));
+    run.ext.send(Input::Dismissed {
+        notice: "m".into(),
+        revision: old_m,
+    });
+    run.ext.send(command("marker"));
+    drop(gate);
+    let new_n = run.revision("n", "new");
+    run.ext.send(action(new_n));
+    run.ext.send(command("end"));
+    run.logged("end", 2000 * MS);
+    assert_eq!(run.ext.logs(), ["gate", "marker", "action n", "end"]);
+}
+
+/// A replacement the app never got (no room in the output queue in time)
+/// leaves the notice on screen the current one: its events still arrive.
+#[test]
+fn a_replacement_that_is_never_delivered_keeps_the_shown_notices_events() {
+    let dir = Scratch::new("lost-replacement");
+    let mut run = start(REPLACES_NOTICES, dir.path());
+    let old_n = run.revision("n", "old");
+    run.revision("m", "old");
+    for id in ["fill", "replace"] {
+        run.ext.send(Input::Command { id: id.into() });
+    }
+    // Nothing is taken until the thread gives up on both replacements.
+    let started = Instant::now();
+    while !run
+        .ext
+        .logs()
+        .iter()
+        .any(|l| l.starts_with("dropped 2 outputs"))
+    {
+        assert!(started.elapsed() < OUTPUT_WAIT * 3, "{:?}", run.ext.logs());
+        std::thread::sleep(10 * MS);
+    }
+    run.ext.send(Input::Action {
+        notice: "n".into(),
+        revision: old_n,
+        action: "ok".into(),
+    });
+    run.ext.send(Input::Command { id: "end".into() });
+    run.logged("end", 2000 * MS);
+    assert!(
+        run.ext.logs().iter().any(|l| l == "action n"),
+        "{:?}",
+        run.ext.logs()
+    );
+}
+
+/// However many ids an extension uses, few are remembered, and forgetting one
+/// never drops the events of a notice still on screen.
+#[test]
+fn remembered_revisions_are_bounded_and_a_forgotten_notice_keeps_its_events() {
+    let mut revisions = Revisions::default();
+    let shown = revisions.next();
+    revisions.delivered("shown".into(), shown);
+    let old = revisions.next();
+    revisions.delivered("n".into(), old);
+    for i in 0..REVISIONS_MAX {
+        let revision = revisions.next();
+        revisions.delivered(format!("id-{i}"), revision);
+    }
+    let new = revisions.next();
+    revisions.delivered("n".into(), new);
+    assert_eq!(revisions.current.len(), REVISIONS_MAX);
+    assert!(!revisions.current.contains_key("shown"));
+    assert!(!revisions.replaced("shown", shown));
+    assert!(revisions.replaced("n", old));
+    assert!(!revisions.replaced("n", new));
+}
+
+/// Playing an overlay again, or a new one after it ended, doesn't bring the
+/// next frame forward: it still waits for the last one's cost.
+#[test]
+fn playing_again_keeps_the_wait_the_last_frame_earned() {
+    let dir = Scratch::new("overlay-pace");
+    let code = "
+        gentle.canvas.draw(g => g.rect(0, 0, 10, 10, '#fff'));
+        gentle.on('command', () => gentle.overlay.play(60000));
+        gentle.overlay.play(60000);";
+    with_worker(code, dir.path(), |worker, shared| {
+        let canvas = |worker: &mut Worker, width, height, moving| {
+            lock(&shared.latest).canvas = Some(Canvas {
+                width,
+                height,
+                moving,
+            });
+            worker.read_canvas();
+        };
+        let play = |worker: &mut Worker| {
+            worker.call(Call::Event("command"), |engine| {
+                engine.emit("command", &json!({ "id": "play" }))
+            });
+        };
+        canvas(worker, 100., 80., true);
+        // The first one starts and draws at once.
+        worker.expire_overlay(worker.now());
+        assert!(worker.frame_due(worker.now()));
+        worker.draw(worker.now());
+        // As after a frame that cost 250 ms of CPU.
+        let next = worker.now() + 1000 * MS;
+        worker.next_frame = next;
+
+        let started = worker.overlay.as_ref().unwrap().started.unwrap();
+        play(worker);
+        worker.expire_overlay(worker.now());
+        assert!(worker.overlay.as_ref().unwrap().started.unwrap() > started);
+        assert_eq!(worker.next_frame, next, "playing again");
+        assert!(!worker.frame_due(next - MS));
+        assert!(worker.frame_due(next));
+
+        // It ends, the app takes its canvas away, and another one plays.
+        worker.expire_overlay(worker.now() + 60_000 * MS);
+        assert!(worker.overlay.is_none());
+        canvas(worker, 0., 0., false);
+        play(worker);
+        canvas(worker, 100., 80., true);
+        assert_eq!(worker.next_frame, next, "a new overlay");
+        assert!(worker.frame_due(next));
+    });
 }
