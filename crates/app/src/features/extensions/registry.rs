@@ -201,7 +201,8 @@ pub struct Registry {
     packages: Vec<Package>,
     saved: BTreeMap<String, Saved>,
     running: Vec<Running>,
-    /// Extensions whose thread hasn't ended yet (running or stopping).
+    /// Extensions whose thread hasn't ended yet (running or stopping), or
+    /// whose storage is being deleted in place ([`Self::delete_data`]).
     alive: HashSet<String>,
     /// Stopped extensions whose thread hasn't ended: what they log while
     /// ending (a save that failed) reaches their last log once it has; one
@@ -901,17 +902,29 @@ impl Registry {
     }
 
     /// Deletes removed extension `id`'s data folder: moved aside at once, or,
-    /// when it can't be, deleted where it is before anything else runs, so
-    /// a start that follows never sees it. Once it is gone the deletion is
-    /// no longer pending.
-    fn delete_data(&mut self, id: &str, cx: &mut App) {
-        let gone = match self.discard(self.dirs.data.join(id), cx) {
-            Ok(()) => true,
-            Err(data) => delete_now(&data),
+    /// when it can't be, deleted where it is off the UI thread. Until that
+    /// ends the extension counts as alive, as if its thread hadn't ended, so
+    /// a start waits for it and never sees the folder. Whether it is gone
+    /// already. Once it is, the deletion is no longer pending.
+    fn delete_data(&mut self, id: &str, cx: &mut App) -> bool {
+        let pending = self.dirs.pending(id);
+        let Err(data) = self.discard(self.dirs.data.join(id), cx) else {
+            clear_pending(&pending);
+            return true;
         };
-        if gone {
-            clear_pending(&self.dirs.pending(id));
-        }
+        self.mark_pending(id);
+        self.alive.insert(id.to_string());
+        let (pump, ended, name) = (self.wake.clone(), self.ended_tx.clone(), id.to_string());
+        cx.background_executor()
+            .spawn(async move {
+                if delete_now(&data) {
+                    clear_pending(&pending);
+                }
+                let _ = ended.try_send(name);
+                let _ = pump.try_send(());
+            })
+            .detach();
+        false
     }
 
     /// Records on disk that `id`'s storage is still to be deleted. When it
@@ -1138,17 +1151,23 @@ impl Registry {
     /// the overlay's end. Returns whether outputs were left.
     fn drain(&mut self, cx: &mut Context<Self>) -> bool {
         while let Ok(id) = self.ended.try_recv() {
-            self.alive.remove(&id);
             if let Some(stopping) = self.stopping.remove(&id) {
                 if let Some(logs) = self.last_logs.get_mut(&id) {
                     *logs = stopping.ext.logs();
                 }
                 self.changed(cx);
             }
+            // Its storage goes first; deleted in place, `id` comes back here
+            // once it is gone.
+            let data = self
+                .after_end
+                .get_mut(&id)
+                .is_some_and(|after| std::mem::take(&mut after.data));
+            if data && !self.delete_data(&id, cx) {
+                continue;
+            }
+            self.alive.remove(&id);
             if let Some(after) = self.after_end.remove(&id) {
-                if after.data {
-                    self.delete_data(&id, cx);
-                }
                 delete(after.package, cx);
                 if let Some((manifest, code)) = after.start {
                     self.start(manifest, code, cx);
@@ -1297,7 +1316,8 @@ impl Registry {
         }
     }
 
-    /// How many extensions' threads haven't ended (as far as the pump knows).
+    /// How many extensions' threads haven't ended (as far as the pump knows),
+    /// with those whose storage is being deleted in place.
     #[cfg(test)]
     pub(super) fn live_threads(&self) -> usize {
         self.alive.len()

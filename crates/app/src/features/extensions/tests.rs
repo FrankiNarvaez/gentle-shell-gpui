@@ -710,6 +710,36 @@ fn a_package_enabled_again_after_it_could_not_be_moved_aside_is_kept(cx: &mut Te
     end_all(&registry, cx);
 }
 
+/// Storage that can't be moved aside is deleted where it is, off the UI
+/// thread: nothing is deleted while `remove` runs, and an extension of that
+/// id enabled meanwhile waits for it, then starts with empty storage.
+#[gpui::test]
+fn storage_deleted_in_place_is_off_the_ui_thread_and_a_start_waits_for_it(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-storage-in-place");
+    let root = scratch.path();
+    let data = root.join("user-extension-data").join("gone");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("storage.json"), r#"{"n":1}"#).unwrap();
+    // A file where the removal area goes: nothing can be moved into it.
+    std::fs::write(root.join("user-extension-data").join(".removed"), "").unwrap();
+    let (registry, cx) = setup(cx, root);
+
+    let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("gone", cx)));
+    assert_eq!(removed, Ok(()));
+    assert!(
+        data.join("storage.json").exists(),
+        "deleted on the UI thread"
+    );
+    // What a start waits for.
+    assert_eq!(live(&registry, cx), 1);
+    let code = "gentle.log('n ' + JSON.stringify(gentle.storage.get('n') ?? null));";
+    install(root, "gone", &manifest("gone", ""), code);
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("gone", cx)));
+    logged(&registry, "gone", "n null", cx);
+    assert!(!data.exists());
+    end_all(&registry, cx);
+}
+
 /// What an earlier run moved aside to delete and didn't finish deleting is
 /// deleted at start; the extensions' storage stays.
 #[gpui::test]
