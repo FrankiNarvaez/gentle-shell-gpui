@@ -50,10 +50,11 @@ declare namespace GentleApi {
 
   /**
    * The argument of `gentle.notify`. A notice whose JSON is over 64 KiB is
-   * rejected whole. A missing or bad id or title, more than 3 actions, two
-   * actions with one id, an unknown `placement`, a `timeoutMs` that isn't a
-   * positive whole number or a wrong type rejects the notice, with every
-   * problem in one line of the extension's log (`notify` doesn't throw).
+   * rejected whole. A missing or bad id or title, a blank title or action
+   * label, more than 3 actions, two actions with one id, an unknown
+   * `placement`, a `timeoutMs` that isn't a positive whole number or a
+   * wrong type rejects the notice, with every problem in one line of the
+   * extension's log (`notify` doesn't throw).
    */
   interface Notice {
     /** Required; the id rule. The same id replaces your earlier notice. */

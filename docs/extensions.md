@@ -133,25 +133,27 @@ the folder "Hello" must be named after the extension id "hello"
 
 | Call | What it does |
 | --- | --- |
-| `gentle.after(ms, fn)` → id | Calls `fn` once after `ms`. |
-| `gentle.every(ms, fn)` → id | Calls `fn` every `ms`. Ticks missed while the extension was busy are not replayed. |
-| `gentle.cancel(id)` | Stops a timer. |
-| `gentle.on(event, fn)` | Listens to an [event](#events). |
+| `gentle.after(ms, fn)` → id | Calls `fn` once after `ms`. Throws a `TypeError` when `ms` isn't a number or `fn` isn't a function. |
+| `gentle.every(ms, fn)` → id | Calls `fn` every `ms`. Ticks missed while the extension was busy are not replayed. Throws as `after` does. |
+| `gentle.cancel(id)` | Stops a timer. An id that isn't a live timer's does nothing. |
+| `gentle.on(event, fn)` | Listens to an [event](#events). Throws a `TypeError` for an unknown event or when `fn` isn't a function. |
 | `gentle.storage.get(key)` | The stored JSON value, or nothing. |
-| `gentle.storage.set(key, value)` | Stores a JSON value. Throws when a [limit](#storage) would be exceeded. |
+| `gentle.storage.set(key, value)` | Stores a JSON value. Throws a `RangeError` when a [limit](#storage) would be exceeded, and a `TypeError` when the value has no JSON (`undefined`, a function). |
 | `gentle.storage.remove(key)` | Removes a key. |
 | `gentle.settings` | Current values of the declared settings: `{ "every-minutes": 60, … }`. |
 | `gentle.notify(notice)` | Shows a [notice](#notices). |
-| `gentle.closeNotice(id)` | Closes your notice with that id, visible or waiting (no `dismissed` is sent). |
-| `gentle.canvas.draw((g, t) => …)` | The function that draws the [canvas](#canvas). |
-| `gentle.overlay.play(ms)` | Shows the canvas over the window for `ms` (rounded up to whole milliseconds, at most 2³¹−1). `0` or less plays nothing; `NaN` logs an error. |
+| `gentle.closeNotice(id)` | Closes your notice with that id, visible or waiting (no `dismissed` is sent). An id that isn't a notice id logs an error. |
+| `gentle.canvas.draw((g, t) => …)` | The function that draws the [canvas](#canvas). Throws a `TypeError` when it isn't a function. |
+| `gentle.overlay.play(ms)` | Shows the canvas over the window for `ms` (rounded up to whole milliseconds, at most 2³¹−1). `0` or less plays nothing; anything that isn't a number, and `NaN`, logs an error. |
 | `gentle.uptime()` | Milliseconds since the app started. |
 | `gentle.language` | The interface language code (`"en"`, `"es"`). |
 | `gentle.log(...values)` | A line in the extension's [log](#debugging). |
 
+A `storage` key that isn't a string throws a `TypeError` in `get`, `set` and `remove`. `notify`, `closeNotice` and `overlay.play` don't throw for a bad argument: the problem is a line in the log.
+
 One call may queue at most 256 notices, logs and other effects, and at most 256 KiB of their text; the rest is dropped with a line in the log. Log lines and error messages are cut to 500 characters.
 
-Timers: at most 64 live at once (one more fails); a delay under 10 ms becomes 10 ms (negative and `NaN` too), and one over 2³¹−1 ms (about 24.8 days) becomes that. There is no `setTimeout`, `fetch`, `require` or `import`. Promises work; their jobs run on the extension's thread and count toward the call that queued them.
+Timers: at most 64 live at once (one more throws a `RangeError`); a delay under 10 ms becomes 10 ms (negative and `NaN` too), and one over 2³¹−1 ms (about 24.8 days) becomes that. There is no `setTimeout`, `fetch`, `require` or `import`. Promises work; their jobs run on the extension's thread and count toward the call that queued them.
 
 ### Events
 
@@ -231,7 +233,7 @@ gentle.notify({
 });
 ```
 
-Too-long text is cut with `…`. A notice whose JSON is over 64 KiB is rejected whole. A missing or bad id or title, more than three actions, two actions with one id, an unknown `placement`, a `timeoutMs` that isn't a positive whole number or a wrong type rejects the notice, with every problem in one message. A longer `timeoutMs` becomes 2³¹−1 ms (about 24.8 days), as a timer's delay does.
+Too-long text is cut with `…`. A notice whose JSON is over 64 KiB is rejected whole. A missing or bad id or title, a blank title or action label, more than three actions, two actions with one id, an unknown `placement`, a `timeoutMs` that isn't a positive whole number or a wrong type rejects the notice, with every problem in one message. A longer `timeoutMs` becomes 2³¹−1 ms (about 24.8 days), as a timer's delay does.
 
 The app keeps notices calm, whatever extensions send:
 
