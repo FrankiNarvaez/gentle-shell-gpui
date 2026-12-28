@@ -112,7 +112,7 @@ pub(crate) mod testing {
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
     use super::registry::{PackageState, Registry};
-    pub(crate) use super::runtime::tests::Scratch;
+    pub(crate) use super::runtime::tests::{Scratch, hold};
 
     /// Writes package `id` (its `extension.json` and `main.js`) into the
     /// extensions folder of data folder `root`.

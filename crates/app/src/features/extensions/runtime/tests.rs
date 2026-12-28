@@ -44,6 +44,33 @@ impl Drop for Scratch {
     }
 }
 
+/// State folders whose extension's thread doesn't end, once its work is
+/// done, until they are released: a thread stuck in native code, which no
+/// stop can cut off.
+static HELD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps the thread of the extension whose state folder is `dir` from
+/// ending until the guard drops.
+pub(crate) struct Held(PathBuf);
+
+pub(crate) fn hold(dir: &Path) -> Held {
+    lock(&HELD).push(dir.to_path_buf());
+    Held(dir.to_path_buf())
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        lock(&HELD).retain(|d| *d != self.0);
+    }
+}
+
+/// The end of an extension's thread: waits while its state folder is held.
+pub(super) fn wait_while_held(dir: &Path) {
+    while lock(&HELD).iter().any(|d| d == dir) {
+        std::thread::sleep(MS * 5);
+    }
+}
+
 struct Running {
     ext: Extension,
     /// Closed once the extension's thread has ended.

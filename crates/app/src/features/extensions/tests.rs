@@ -12,8 +12,10 @@ use gpui_kit::{
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use gentle_core::extensions::lifecycle::STOP_WAIT;
+
 use super::registry::{PackageState, PackageView, Registry};
-use super::runtime::tests::Scratch;
+use super::runtime::tests::{Scratch, hold};
 use super::saved::Reason;
 use crate::shared::{language, themes};
 
@@ -379,6 +381,126 @@ fn remove_deletes_both_folders_and_refuses_other_paths(cx: &mut TestAppContext) 
     assert!(view(&registry, "keep", cx).is_none());
     assert_eq!(saved(root, "keep"), Value::Null);
     assert!(outside.exists());
+}
+
+/// How many extensions' threads haven't ended: stops every running one
+/// first, as quitting does.
+fn alive(registry: &Entity<Registry>, cx: &mut VisualTestContext) -> usize {
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.stop_all(cx).0))
+}
+
+const NOT_STOPPED_LINE: &str = "its thread did not stop within 5 s";
+
+/// A stopped extension whose thread hasn't ended 5 s later shows as not
+/// stopped, with a line in its log; enabling it again waits for its thread
+/// to end, then starts a fresh runtime. A thread that ends in time never
+/// shows as not stopped.
+#[gpui::test]
+fn a_thread_that_does_not_stop_in_time_shows_as_not_stopped(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-not-stopped");
+    let root = scratch.path();
+    install(
+        root,
+        "stuck",
+        &manifest("stuck", ""),
+        "gentle.log('started');",
+    );
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "stuck", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "stuck", cx);
+    logged(&registry, "stuck", "started", cx);
+
+    let held = hold(&root.join("user-extension-data").join("stuck"));
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("stuck", cx)));
+    draw(cx);
+    assert_eq!(state(&registry, "stuck", cx), Some(PackageState::Off));
+    cx.executor().advance_clock(STOP_WAIT - MS);
+    draw(cx);
+    assert_eq!(state(&registry, "stuck", cx), Some(PackageState::Off));
+    cx.executor().advance_clock(MS);
+    wait_state(&registry, "stuck", "not stopped", cx, |s| {
+        *s == PackageState::NotStopped
+    });
+    logged(&registry, "stuck", NOT_STOPPED_LINE, cx);
+
+    // Enabling it again keeps waiting for its thread, shown as not stopped.
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("stuck", cx)));
+    wait(cx, "enabled again", |_| {
+        saved(root, "stuck")["enabled"] == json!(true)
+    });
+    std::thread::sleep(200 * MS);
+    draw(cx);
+    assert_eq!(
+        state(&registry, "stuck", cx),
+        Some(PackageState::NotStopped)
+    );
+    assert!(palette(cx).is_empty());
+    let logs = view(&registry, "stuck", cx).unwrap().logs;
+    assert_eq!(
+        logs.iter().filter(|l| *l == "started").count(),
+        1,
+        "{logs:?}"
+    );
+
+    // Once it ends, what waited runs: a fresh runtime.
+    drop(held);
+    wait(cx, "a fresh runtime", |cx| {
+        state(&registry, "stuck", cx) == Some(PackageState::Running)
+            && view(&registry, "stuck", cx).is_some_and(|p| p.logs == ["started"])
+    });
+
+    // A stop whose thread ends in time.
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("stuck", cx)));
+    wait(cx, "its thread ended", |cx| alive(&registry, cx) == 0);
+    cx.executor().advance_clock(STOP_WAIT);
+    draw(cx);
+    assert_eq!(state(&registry, "stuck", cx), Some(PackageState::Off));
+    let logs = view(&registry, "stuck", cx).unwrap().logs;
+    assert!(
+        !logs.iter().any(|l| l.contains(NOT_STOPPED_LINE)),
+        "{logs:?}"
+    );
+}
+
+/// Removing an extension whose thread doesn't end keeps its package and
+/// storage while the thread lives (listed again, it shows as not stopped);
+/// they are deleted once it ends.
+#[gpui::test]
+fn removing_a_thread_that_does_not_stop_keeps_its_files_while_it_lives(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-not-stopped-remove");
+    let root = scratch.path();
+    let package = install(
+        root,
+        "gone",
+        &manifest("gone", ""),
+        "gentle.storage.set('n', 1);",
+    );
+    let data = root.join("user-extension-data").join("gone");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("storage.json"), r#"{"n":0}"#).unwrap();
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "gone", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "gone", cx);
+
+    let held = hold(&data);
+    let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("gone", cx)));
+    assert_eq!(removed, Ok(()));
+    assert_eq!(saved(root, "gone"), Value::Null);
+    cx.executor().advance_clock(STOP_WAIT);
+    std::thread::sleep(200 * MS);
+    draw(cx);
+    assert!(package.exists() && data.join("storage.json").exists());
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
+    wait_state(&registry, "gone", "listed as not stopped", cx, |s| {
+        *s == PackageState::NotStopped
+    });
+    logged(&registry, "gone", NOT_STOPPED_LINE, cx);
+    assert!(package.exists() && data.join("storage.json").exists());
+
+    drop(held);
+    wait(cx, "both folders deleted", |_| {
+        !package.exists() && !data.exists()
+    });
 }
 
 /// A setting is checked against its declaration, saved and sent; the

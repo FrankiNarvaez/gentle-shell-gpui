@@ -422,6 +422,8 @@ impl Outbox {
 
 /// The thread's body: a panic anywhere in it disables the extension.
 fn run(start: Start, outbox: Outbox, events: Receiver<Input>) {
+    #[cfg(test)]
+    let state_dir = start.state_dir.clone();
     let ran = catch_unwind(AssertUnwindSafe(|| {
         if let Some(mut worker) = Worker::new(start, &outbox, events) {
             worker.run();
@@ -435,6 +437,8 @@ fn run(start: Start, outbox: Outbox, events: Receiver<Input>) {
             .unwrap_or_else(|| "unknown panic".to_string());
         outbox.disable(DisableReason::Fatal(Fatal::Panic(message)));
     }
+    #[cfg(test)]
+    tests::wait_while_held(&state_dir);
 }
 
 /// The canvas overlay playing: how long it lasts and when it started on

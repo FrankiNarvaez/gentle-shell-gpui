@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use gentle_core::extensions::budget::{DRAW, WINDOW};
+use gentle_core::extensions::lifecycle::STOP_WAIT;
 use gentle_core::extensions::{
     Budget, Manifest, NoticeKey, NoticeQueue, SettingDecl, Supervisor, is_valid_id, resolve,
     validate_set,
@@ -69,6 +70,15 @@ struct Running {
     ext: Extension,
 }
 
+/// A stopped extension whose thread hasn't ended.
+struct Stopping {
+    ext: Extension,
+    /// Which stop it was, so a later stop's wait isn't cut short.
+    serial: u64,
+    /// Its thread didn't end within [`STOP_WAIT`].
+    overdue: bool,
+}
+
 /// What waits for an extension's thread to end.
 enum AfterEnd {
     /// It was enabled again: a fresh runtime.
@@ -98,6 +108,9 @@ pub enum PackageState {
     Changed,
     /// It can't run: the problems, in English, as the author wrote them.
     Rejected(Vec<String>),
+    /// Its thread didn't end within [`STOP_WAIT`] of being asked to stop:
+    /// it isn't started again and its files aren't deleted while it lives.
+    NotStopped,
 }
 
 /// A manifest command, its title in the interface language.
@@ -156,8 +169,11 @@ pub struct Registry {
     /// Extensions whose thread hasn't ended yet (running or stopping).
     alive: HashSet<String>,
     /// Stopped extensions whose thread hasn't ended: what they log while
-    /// ending (a save that failed) reaches their last log once it has.
-    stopping: HashMap<String, Extension>,
+    /// ending (a save that failed) reaches their last log once it has; one
+    /// that takes over [`STOP_WAIT`] shows as not stopped.
+    stopping: HashMap<String, Stopping>,
+    /// Counts the stops.
+    stops: u64,
     after_end: HashMap<String, AfterEnd>,
     /// The last log of extensions that stopped.
     last_logs: HashMap<String, Vec<String>>,
@@ -245,6 +261,7 @@ impl Registry {
             running: Vec::new(),
             alive: HashSet::new(),
             stopping: HashMap::new(),
+            stops: 0,
             after_end: HashMap::new(),
             last_logs: HashMap::new(),
             notices: NoticeQueue::default(),
@@ -646,6 +663,13 @@ impl Registry {
     }
 
     fn state(&self, package: &Package) -> PackageState {
+        if self
+            .stopping
+            .get(&package.folder)
+            .is_some_and(|s| s.overdue)
+        {
+            return PackageState::NotStopped;
+        }
         let valid = match &package.outcome {
             Err(problems) => return PackageState::Rejected(problems.clone()),
             Ok(valid) => valid,
@@ -829,7 +853,9 @@ impl Registry {
     }
 
     /// Stops extension `id`'s runtime (its thread ends by itself) and drops
-    /// its notices, its overlay and its place in the overlay line.
+    /// its notices, its overlay and its place in the overlay line. A thread
+    /// still alive [`STOP_WAIT`] later shows as not stopped; the UI thread
+    /// never waits for it.
     fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(at) = self.running.iter().position(|r| r.id == id) else {
             return;
@@ -839,7 +865,25 @@ impl Registry {
         self.slow_paints.remove(id);
         self.last_logs
             .insert(running.id.clone(), running.ext.logs());
-        self.stopping.insert(running.id, running.ext);
+        // A thread that already ended (it disabled itself) has nothing left
+        // to wait for.
+        if self.alive.contains(id) {
+            self.stops += 1;
+            let (name, serial) = (running.id.clone(), self.stops);
+            self.stopping.insert(
+                running.id,
+                Stopping {
+                    ext: running.ext,
+                    serial,
+                    overdue: false,
+                },
+            );
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(STOP_WAIT).await;
+                let _ = this.update(cx, |r, cx| r.not_stopped(&name, serial, cx));
+            })
+            .detach();
+        }
         let shown = self.notices.remove_extension(id);
         self.shown.retain(|key, _| key.extension != id);
         self.showing(shown);
@@ -848,6 +892,26 @@ impl Registry {
             self.end_overlay();
         }
         self.redraw(cx);
+    }
+
+    /// [`STOP_WAIT`] passed since stop `serial` of extension `id`: if that
+    /// thread is still alive it shows as not stopped, with a line in its log.
+    /// What waits for it (a start, deleting its files) still waits.
+    fn not_stopped(&mut self, id: &str, serial: u64, cx: &mut Context<Self>) {
+        let Some(stopping) = self
+            .stopping
+            .get_mut(id)
+            .filter(|s| s.serial == serial && !s.overdue)
+        else {
+            return;
+        };
+        stopping.overdue = true;
+        stopping.ext.log(&format!(
+            "its thread did not stop within {} s: it isn't started again and its files aren't deleted until it ends or the app restarts",
+            STOP_WAIT.as_secs()
+        ));
+        self.last_logs.insert(id.to_string(), stopping.ext.logs());
+        self.changed(cx);
     }
 
     /// Notices that just became visible: their timeouts start now.
@@ -876,10 +940,10 @@ impl Registry {
     fn drain(&mut self, cx: &mut Context<Self>) -> bool {
         while let Ok(id) = self.ended.try_recv() {
             self.alive.remove(&id);
-            if let Some(ext) = self.stopping.remove(&id)
-                && let Some(logs) = self.last_logs.get_mut(&id)
-            {
-                *logs = ext.logs();
+            if let Some(stopping) = self.stopping.remove(&id) {
+                if let Some(logs) = self.last_logs.get_mut(&id) {
+                    *logs = stopping.ext.logs();
+                }
                 self.changed(cx);
             }
             match self.after_end.remove(&id) {

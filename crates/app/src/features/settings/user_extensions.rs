@@ -278,6 +278,10 @@ fn state_chip(state: &PackageState, cx: &App) -> (String, Hsla) {
             text("settings.user_extensions.state.rejected"),
             ui::danger(),
         ),
+        PackageState::NotStopped => (
+            text("settings.user_extensions.state.not_stopped"),
+            ui::danger(),
+        ),
     }
 }
 

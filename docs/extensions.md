@@ -187,6 +187,8 @@ Your code runs on its own thread, never on the window's: a slow extension never 
 
 A disabled extension stays disabled after a restart, with its reason, until you enable it again; enabling starts a fresh runtime. Disabling drops its notices, frames and timers. The [`runaway`](extensions/examples/runaway/) example shows it.
 
+**Stopping.** Turning an extension off, the app disabling it, removing it or changing its files stops it: the running call is cut off, its storage is saved and its thread ends, usually within milliseconds. The window never waits for it. A thread that hasn't ended 5 s later (stuck where a stop can't cut it off) shows as **Not stopped** in Configuration → Extensions, with a line in its log. While that thread lives the extension isn't started again (enabling it waits) and its package and storage aren't deleted (removing it waits); once it ends, what waited happens. A thread can't be killed: if it never ends, restarting the app ends it.
+
 ## Storage
 
 One private JSON object per extension, kept in memory on its thread; `get` never waits on the disk.
@@ -202,7 +204,7 @@ One private JSON object per extension, kept in memory on its thread; `get` never
 - **Where:** `<app data>/user-extension-data/<id>/storage.json`, written only by the app. Don't edit it while the app runs.
 - **Failed save:** the changes are kept and saving is retried after 1, 2, 4… seconds, up to every 30 s; each failure is a line in the log.
 - **Unreadable file:** one larger than the limit (reading stops just past it), that isn't valid JSON or breaks these limits is kept aside as `storage.json.corrupt`; the extension starts with empty storage and a line in its log. One the app can't read at all (a permission, a disk error) stays where it is: the extension starts empty, with a line in its log, and its storage isn't saved over that file. The same holds for a bad file the app can't set aside (the log says so): nothing is saved while the extension runs, even if the problem goes away; restart it to try again.
-- **Removing** the extension in Configuration deletes its package and its storage.
+- **Removing** the extension in Configuration deletes its package and its storage once its thread has ended ([stopping](#budgets-what-disables-an-extension)).
 
 ## Notices
 

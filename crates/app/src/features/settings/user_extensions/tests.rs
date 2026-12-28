@@ -3,13 +3,14 @@
 
 use std::path::Path;
 
+use gentle_core::extensions::lifecycle::STOP_WAIT;
 use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
 use super::UserExtensions;
 use crate::features::extensions::registry::{PackageState, Registry};
 use crate::features::extensions::saved::Reason;
-use crate::features::extensions::testing::{Scratch, init, install, state, wait};
+use crate::features::extensions::testing::{Scratch, hold, init, install, state, wait};
 use crate::shared::themes;
 
 fn manifest(id: &str, extra: &str) -> String {
@@ -233,6 +234,30 @@ fn a_choice_setting_is_saved_and_reaches_the_extension(cx: &mut TestAppContext) 
     ));
     assert_eq!(saved(root, "set")["settings"], json!({ "every": 30 }));
     assert!(drawn(cx, "user-extension-setting-set-every:30 min"));
+}
+
+/// An extension whose thread didn't end after it was turned off shows as
+/// not stopped.
+#[gpui::test]
+fn a_thread_that_does_not_stop_shows_on_the_page(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("page-not-stopped");
+    let root = scratch.path();
+    install(root, "stuck", &manifest("stuck", ""), "");
+    let (registry, _page, cx) = open(cx, root);
+    wait(cx, "found", |cx| state(&registry, "stuck", cx).is_some());
+    enable(&registry, "stuck", cx);
+    wait(cx, "running", |cx| {
+        state(&registry, "stuck", cx) == Some(PackageState::Running)
+    });
+    let _held = hold(&root.join("user-extension-data").join("stuck"));
+    click(cx, "user-extension-toggle-stuck");
+    cx.executor().advance_clock(STOP_WAIT);
+    wait(cx, "the chip", |cx| {
+        drawn(
+            cx,
+            "user-extension-state-stuck:Not stopped: restart the app",
+        )
+    });
 }
 
 /// With no packages: one line, the folder and the guide.

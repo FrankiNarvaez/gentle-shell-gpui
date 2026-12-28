@@ -5,6 +5,7 @@
 //! what comes back.
 
 pub mod budget;
+pub mod lifecycle;
 pub mod localized;
 pub mod log;
 pub mod manifest;

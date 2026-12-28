@@ -862,6 +862,7 @@
   "settings.user_extensions.state.disabled": "Disabled: {reason}",
   "settings.user_extensions.state.changed": "Changed since you enabled it",
   "settings.user_extensions.state.rejected": "Can't load",
+  "settings.user_extensions.state.not_stopped": "Not stopped: restart the app",
   "settings.user_extensions.reason.overrun": "used too much CPU",
   "settings.user_extensions.reason.load_error": "its code failed to start",
   "settings.user_extensions.reason.out_of_memory": "ran out of memory",

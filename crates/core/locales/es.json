@@ -862,6 +862,7 @@
   "settings.user_extensions.state.disabled": "Desactivada: {reason}",
   "settings.user_extensions.state.changed": "Cambió desde que la activaste",
   "settings.user_extensions.state.rejected": "No se puede cargar",
+  "settings.user_extensions.state.not_stopped": "No se detuvo: reinicia la app",
   "settings.user_extensions.reason.overrun": "usó demasiada CPU",
   "settings.user_extensions.reason.load_error": "su código no pudo arrancar",
   "settings.user_extensions.reason.out_of_memory": "se quedó sin memoria",
