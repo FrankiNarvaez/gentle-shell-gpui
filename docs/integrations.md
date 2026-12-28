@@ -692,7 +692,7 @@ JavaScript packages the person adds, run by the app itself ([ADR 0005](adr/0005-
 
 | Path or key | Written by | Read by | Contents |
 | --- | --- | --- | --- |
-| `<data>/gentle-shell-gpui/user-extensions/<id>/` | The person | App | One package per folder, named after its id: `extension.json` and `main.js`. The app never writes here, except that removing an extension in Configuration deletes its folder. |
+| `<data>/gentle-shell-gpui/user-extensions/<id>/` | The person | App | One package per folder, named after its id: `extension.json` and `main.js`, named exactly so even where the file system ignores case (rejected otherwise). The app never writes here, except that removing an extension in Configuration deletes its folder. |
 | `<data>/gentle-shell-gpui/user-extension-data/<id>/` | App | App | `storage.json`, the extension's private storage (saved at most once a second, atomically, and on disable and exit); `storage.json.corrupt` when an unreadable file was set aside. Deleted with the extension. |
 | `extensions` in the app's `settings.json` | App | App | One entry per extension id: `{ "enabled": bool, "digest": "<SHA-256 hex>", "disabled": { "reason": "overrun" \| "load-error" \| "out-of-memory" \| "panic", "detail": "<English, for the author>", "at": <seconds since 1970> } \| null, "settings": { "<setting id>": <value> } }`. `digest` covers `extension.json` and every `.js` file of the package (by relative path, at most 4 MiB) when the person enabled it; a package whose digest differs since is not started (*changed*). `disabled` is set only when the app disabled it, and cleared by enabling again. A malformed entry reads as off. Written at once, keeping the file's other keys (`features/extensions/saved.rs`, `registry.rs`). |
 

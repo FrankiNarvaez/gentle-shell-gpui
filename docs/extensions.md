@@ -40,6 +40,8 @@ user-extensions/
     └── main.js
 ```
 
+The names must be exactly these, in lower case, on every system: a package with `Main.js` or `main.JS` is rejected.
+
 `extension.json`:
 
 ```json
@@ -80,7 +82,7 @@ gentle.on('command', ({ id }) => {
 
 - **Text** is a string, or an object of language code → string that must include `"en"`, the fallback for every other language: `{ "en": "Water reminder", "es": "Recordatorio de agua" }`.
 - **Unknown fields are ignored**, so a newer manifest still loads; a known field with the wrong type is an error.
-- **The entry point is always `main.js`** at the package root (a `"main"` field is ignored).
+- **The entry point is always `main.js`** at the package root (a `"main"` field is ignored). `extension.json` and `main.js` must be named exactly so, in lower case, even where the system ignores case.
 - **Package limits:** `extension.json` up to 64 KiB, `main.js` up to 1 MiB; the package folder and both files may not be symbolic links; at most 100 packages are looked at.
 
 ### Settings
@@ -121,6 +123,7 @@ commands: duplicate id "show"
 settings[0].default: must be one of 20, 30, 60
 settings[1].type: must be toggle, choice, text or number
 extension.json is larger than 64 KiB
+main.js must be in the package's folder, named exactly "main.js"
 the folder "Hello" must be named after the extension id "hello"
 ```
 
