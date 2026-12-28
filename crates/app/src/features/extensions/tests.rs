@@ -394,6 +394,18 @@ fn live(registry: &Entity<Registry>, cx: &mut VisualTestContext) -> usize {
     cx.update(|_, cx| registry.read(cx).live_threads())
 }
 
+/// Stops every extension and waits for their threads to end, for a test
+/// that ends with extensions running: a thread saves its storage as it
+/// ends, which would make the scratch folder again once it is deleted.
+fn end_all(registry: &Entity<Registry>, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        registry.update(cx, |r, cx| {
+            r.stop_all(cx);
+        })
+    });
+    wait(cx, "their threads ended", |cx| live(registry, cx) == 0);
+}
+
 const NOT_STOPPED_LINE: &str = "its thread did not stop within 5 s";
 
 /// A stopped extension whose thread hasn't ended 5 s later shows as not
@@ -728,6 +740,7 @@ fn at_start_the_first_16_by_id_run_and_the_rest_wait_for_room(cx: &mut TestAppCo
     enable(&registry, "ext-17", cx);
     logged(&registry, "ext-17", "started", cx);
     assert_eq!(saved(root, "ext-17")["enabled"], json!(true));
+    end_all(&registry, cx);
 }
 
 /// Threads still ending count toward the limit: with 16 turned off but
@@ -762,6 +775,7 @@ fn threads_still_ending_count_toward_the_limit(cx: &mut TestAppContext) {
     drop(held);
     wait(cx, "their threads ended", |cx| live(&registry, cx) == 0);
     enable(&registry, &ids[16], cx);
+    end_all(&registry, cx);
 }
 
 /// At a reload, an enabled extension whose thread hasn't ended keeps the
@@ -811,6 +825,7 @@ fn at_reload_one_whose_thread_has_not_ended_keeps_its_slot(cx: &mut TestAppConte
         Some(PackageState::OverLimit)
     );
     assert_eq!(live(&registry, cx), 16);
+    end_all(&registry, cx);
 }
 
 /// With 16 active, enabling a 17th is refused and changes nothing about it:
@@ -873,6 +888,7 @@ fn enabling_a_17th_is_refused_and_changes_nothing(cx: &mut TestAppContext) {
     logged(&registry, "ext-17", "started", cx);
     assert_eq!(saved(root, "ext-17")["enabled"], json!(true));
     assert!(!refused(cx));
+    end_all(&registry, cx);
 }
 
 /// Turning the 16 active extensions off and on again, three times while
@@ -930,14 +946,7 @@ fn burst_disable_enable_at_the_limit(cx: &mut TestAppContext) {
     wait(cx, "the 16 running again", |cx| {
         running(&registry, &ids[..16], cx) && live(&registry, cx) == 16
     });
-    // Ended before the scratch folder goes: a thread saves its storage as
-    // it ends, which would make the folder again.
-    cx.update(|_, cx| {
-        registry.update(cx, |r, cx| {
-            r.stop_all(cx);
-        })
-    });
-    wait(cx, "their threads ended", |cx| live(&registry, cx) == 0);
+    end_all(&registry, cx);
 }
 
 /// Turning an extension whose thread doesn't end off and on, and reloading,
