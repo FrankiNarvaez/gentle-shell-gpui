@@ -182,6 +182,10 @@ fn too_large(name: &str, max: usize) -> String {
 /// a zero byte, its length (8 bytes, little endian) and its bytes. The two
 /// files already read are hashed as read, so the digest covers the code
 /// that runs. At most [`DIGEST_MAX_BYTES`] in all.
+///
+/// An error unless the folder lists both files under their exact names:
+/// a file system that ignores case also opens `main.JS` as `main.js`, and
+/// that code would run without being covered.
 pub fn digest(root: &Path, manifest: &[u8], main: &[u8]) -> Result<String, String> {
     let mut files = Vec::new();
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -206,6 +210,13 @@ pub fn digest(root: &Path, manifest: &[u8], main: &[u8]) -> Result<String, Strin
             } else if kind.is_file() && (relative == MANIFEST || name.ends_with(".js")) {
                 files.push((relative, entry.path()));
             }
+        }
+    }
+    for name in [MANIFEST, MAIN] {
+        if !files.iter().any(|(relative, _)| relative == name) {
+            return Err(format!(
+                "{name} must be in the package's folder, named exactly \"{name}\""
+            ));
         }
     }
     files.sort();
@@ -366,5 +377,27 @@ mod tests {
             Ok(_) => panic!("over the digest's limit"),
         }
         assert!(scan_one(&root, "nothing").is_none());
+    }
+
+    /// A file system that ignores case opens `main.JS` as `main.js`, which
+    /// would run code the digest doesn't cover: the exact names are required
+    /// (one that doesn't ignore it finds the file missing).
+    #[test]
+    fn files_spelled_differently_are_rejected() {
+        let scratch = Scratch::new("discovery-case");
+        let root = scratch.path().join("user-extensions");
+        for (folder, name, spelled) in [
+            ("main", MAIN, "main.JS"),
+            ("manifest", MANIFEST, "Extension.json"),
+        ] {
+            let dir = package(&root, folder, &HELLO.replace("hello", folder), "");
+            std::fs::rename(dir.join(name), dir.join(spelled)).unwrap();
+            let problem = if dir.join(name).exists() {
+                format!("{name} must be in the package's folder, named exactly \"{name}\"")
+            } else {
+                format!("{name} is missing")
+            };
+            assert_eq!(problems(&scan(&root), folder), [problem]);
+        }
     }
 }

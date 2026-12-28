@@ -10,6 +10,7 @@ use gpui_kit::{
     TestAppContext, VisualTestContext, Window, div,
 };
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::registry::{PackageState, PackageView, Registry};
 use super::runtime::tests::Scratch;
@@ -241,6 +242,40 @@ fn a_package_changed_after_enabling_does_not_run(cx: &mut TestAppContext) {
 
     enable(&registry, "probe", cx);
     logged(&registry, "probe", "v2", cx);
+}
+
+/// The code of an enabled package whose `main.js` is then spelled another
+/// way never runs, whether or not the file system tells them apart.
+#[gpui::test]
+fn main_spelled_differently_does_not_run(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-main-case");
+    let root = scratch.path();
+    let dir = install(root, "probe", &manifest("probe", ""), "gentle.log('v1');");
+    std::fs::rename(dir.join("main.js"), dir.join("main.JS")).unwrap();
+    // A consent that covers the manifest alone, as a digest that passed
+    // `main.JS` over would be.
+    let covered = manifest("probe", "");
+    let mut hasher = Sha256::new();
+    hasher.update(b"extension.json\0");
+    hasher.update((covered.len() as u64).to_le_bytes());
+    hasher.update(&covered);
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    themes::write_key(
+        &root.join("settings.json"),
+        "extensions",
+        json!({ "probe": { "enabled": true, "digest": digest } }),
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.JS"), "gentle.log('v2');").unwrap();
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "probe", "found", cx, |_| true);
+    let found = state(&registry, "probe", cx).unwrap();
+    assert!(matches!(found, PackageState::Rejected(_)), "{found:?}");
+    assert!(view(&registry, "probe", cx).unwrap().logs.is_empty());
 }
 
 /// A runaway is disabled: the reason is saved, its notices go, and
