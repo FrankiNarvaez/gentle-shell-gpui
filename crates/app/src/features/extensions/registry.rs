@@ -137,7 +137,7 @@ pub enum PackageState {
     /// It can't run: the problems, in English, as the author wrote them.
     Rejected(Vec<String>),
     /// Its thread didn't end within [`STOP_WAIT`] of being asked to stop:
-    /// it isn't started again and its files aren't deleted while it lives.
+    /// it isn't started again and its storage isn't deleted while it lives.
     NotStopped,
     /// Enabled, but not started: `ACTIVE_MAX` others were already active.
     /// Enabling it again once there is room starts it.
@@ -1107,7 +1107,7 @@ impl Registry {
 
     /// [`STOP_WAIT`] passed since stop `serial` of extension `id`: if that
     /// thread is still alive it shows as not stopped, with a line in its log.
-    /// What waits for it (a start, deleting its files) still waits. A thread
+    /// What waits for it (a start, deleting its storage) still waits. A thread
     /// that has ended, even if the pump hasn't heard yet, is never marked.
     fn not_stopped(&mut self, id: &str, serial: u64, cx: &mut Context<Self>) {
         let Some(stopping) = self
@@ -1119,7 +1119,7 @@ impl Registry {
         };
         stopping.overdue = true;
         stopping.ext.log(&format!(
-            "its thread did not stop within {} s: it isn't started again and its files aren't deleted until it ends or the app restarts",
+            "its thread did not stop within {} s: it isn't started again and its storage isn't deleted until it ends or the app restarts",
             STOP_WAIT.as_secs()
         ));
         self.last_logs.insert(id.to_string(), stopping.ext.logs());
