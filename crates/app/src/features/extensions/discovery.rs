@@ -1,6 +1,7 @@
 //! Finding packages in `<app data>/user-extensions/` (and, in development
-//! mode, `<app data>/user-extensions-dev/`; ADR 0005, Trust model): one folder per package, named after its id, with
-//! `extension.json` and `main.js`. A folder that can't be a package is
+//! mode, `<app data>/user-extensions-dev/`; ADR 0005, Trust model): one
+//! folder per package, named after its id, with `extension.json` and
+//! `main.js`. A folder that can't be a package is
 //! listed with its problems, never skipped silently and never a crash. Every
 //! read is capped, nothing follows a symbolic link, and the digest that
 //! binds the person's consent covers the bytes that were read.
@@ -87,6 +88,7 @@ pub fn scan_dev(dir: &Path, installed: &Path) -> Vec<Found> {
         folder, outcome, ..
     } in &mut found
     {
+        // Whatever `scan` lists there takes the id, a symbolic link too.
         let taken =
             std::fs::symlink_metadata(installed.join(&*folder)).is_ok_and(|meta| !meta.is_file());
         if taken {

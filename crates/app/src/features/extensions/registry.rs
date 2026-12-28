@@ -84,7 +84,7 @@ impl Dirs {
     }
 
     /// The folder package `id`'s storage lives in.
-    fn state(&self, id: &str) -> PathBuf {
+    fn storage(&self, id: &str) -> PathBuf {
         match id.strip_prefix(DEV_PREFIX) {
             Some(folder) => self.dev_data.join(folder),
             None => self.data.join(id),
@@ -110,6 +110,27 @@ struct Package {
 }
 
 impl Package {
+    /// `found` as package `id`, and its code when it is valid.
+    fn new(id: String, found: Found) -> (Self, Option<String>) {
+        let (outcome, code) = match found.outcome {
+            Ok(loaded) => (
+                Ok(Valid {
+                    manifest: loaded.manifest,
+                    digest: loaded.digest,
+                }),
+                Some(loaded.code),
+            ),
+            Err(problems) => (Err(problems), None),
+        };
+        let package = Self {
+            id,
+            folder: found.folder,
+            path: found.path,
+            outcome,
+        };
+        (package, code)
+    }
+
     fn dev(&self) -> bool {
         self.id.starts_with(DEV_PREFIX)
     }
@@ -923,10 +944,11 @@ impl Registry {
         }
     }
 
-    /// Writes what is saved about package `id` to the app's `settings.json`,
-    /// with the rest of its folder's, keeping the file's other keys. At once,
-    /// as the app's other settings are, so two quick changes can't land
-    /// swapped.
+    /// Writes what is saved about the packages to the app's `settings.json`,
+    /// keeping the file's other keys. `id` only selects which key is written,
+    /// whole: development mode's when it starts with [`DEV_PREFIX`], else the
+    /// installed packages'. At once, as the app's other settings are, so two
+    /// quick changes can't land swapped.
     fn persist(&mut self, id: &str) {
         let dev = id.starts_with(DEV_PREFIX);
         let (key, value) = if dev {
@@ -963,19 +985,9 @@ impl Registry {
         self.packages = found
             .into_iter()
             .map(|f| {
-                let outcome = f.outcome.map(|loaded| {
-                    code.insert(f.folder.clone(), loaded.code);
-                    Valid {
-                        manifest: loaded.manifest,
-                        digest: loaded.digest,
-                    }
-                });
-                Package {
-                    id: f.folder.clone(),
-                    folder: f.folder,
-                    path: f.path,
-                    outcome,
-                }
+                let (package, text) = Package::new(f.folder.clone(), f);
+                code.extend(text.map(|text| (package.id.clone(), text)));
+                package
             })
             .chain(dev)
             .collect();
@@ -1015,20 +1027,19 @@ impl Registry {
     /// What a look at the development folder found. A package counts once
     /// two looks in a row found the same, so one being saved isn't taken
     /// halfway: a new content runs, in place of the one before; a problem
-    /// stops it; a package that went is dropped.
+    /// stops it. A package is dropped once two looks in a row didn't find it,
+    /// so one replaced by a rename isn't stopped.
     fn apply_dev(&mut self, found: Vec<Found>, cx: &mut Context<Self>) {
         if !self.dev_enabled {
             return;
         }
+        let found: Vec<(Package, Option<String>)> = found
+            .into_iter()
+            .map(|f| Package::new(dev_id(&f.folder), f))
+            .collect();
         let seen = found
             .iter()
-            .map(|f| {
-                let seen = match &f.outcome {
-                    Ok(loaded) => Ok(loaded.digest.clone()),
-                    Err(problems) => Err(problems.clone()),
-                };
-                (f.folder.clone(), seen)
-            })
+            .map(|(package, _)| (package.folder.clone(), package.seen()))
             .collect();
         let before = std::mem::replace(&mut self.dev_seen, seen);
         let gone: Vec<String> = self
@@ -1043,12 +1054,12 @@ impl Registry {
             self.drop_dev(&id, cx);
         }
         let mut code = HashMap::new();
-        for f in found {
-            let seen = &self.dev_seen[&f.folder];
-            if before.get(&f.folder) != Some(seen) {
+        for (package, text) in found {
+            let seen = &self.dev_seen[&package.folder];
+            if before.get(&package.folder) != Some(seen) {
                 continue;
             }
-            let id = dev_id(&f.folder);
+            let id = package.id.clone();
             let listed = self.packages.iter().find(|p| p.id == id).map(Package::seen);
             if listed.as_ref() != Some(seen) {
                 changed = true;
@@ -1056,27 +1067,14 @@ impl Registry {
                 if listed.is_some() {
                     self.reloaded.insert(id.clone());
                 }
-                if let Ok(loaded) = &f.outcome {
+                if let Ok(valid) = &package.outcome {
                     let entry = self.saved.entry(id.clone()).or_default();
                     entry.enabled = true;
-                    entry.digest = loaded.digest.clone();
+                    entry.digest = valid.digest.clone();
                 }
-                self.packages.push(Package {
-                    id: id.clone(),
-                    folder: f.folder,
-                    path: f.path,
-                    outcome: match &f.outcome {
-                        Ok(loaded) => Ok(Valid {
-                            manifest: loaded.manifest.clone(),
-                            digest: loaded.digest.clone(),
-                        }),
-                        Err(problems) => Err(problems.clone()),
-                    },
-                });
+                self.packages.push(package);
             }
-            if let Ok(loaded) = f.outcome {
-                code.insert(id, loaded.code);
-            }
+            code.extend(text.map(|text| (id, text)));
         }
         self.sort_packages();
         let running = self.running.len();
@@ -1256,22 +1254,7 @@ impl Registry {
             return;
         }
         self.refused = None;
-        let (valid, code) = match found.outcome {
-            Ok(loaded) => (
-                Ok(Valid {
-                    manifest: loaded.manifest,
-                    digest: loaded.digest,
-                }),
-                Some(loaded.code),
-            ),
-            Err(problems) => (Err(problems), None),
-        };
-        let package = Package {
-            id: id.clone(),
-            folder: id.clone(),
-            path: found.path,
-            outcome: valid,
-        };
+        let (package, code) = Package::new(id.clone(), found);
         match self.packages.iter_mut().find(|p| p.id == id) {
             Some(slot) => *slot = package,
             None => {
@@ -1324,7 +1307,7 @@ impl Registry {
         if !id.starts_with(DEV_PREFIX) {
             clear_pending(&self.dirs.pending(&id));
         }
-        let state_dir = self.dirs.state(&id);
+        let state_dir = self.dirs.storage(&id);
         let kept = self.in_place.remove(&id) && std::fs::symlink_metadata(&state_dir).is_ok();
         let (wake, woken) = async_channel::bounded(1);
         let ext = Extension::start(Start {
