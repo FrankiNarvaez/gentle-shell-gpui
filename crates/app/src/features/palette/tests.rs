@@ -136,7 +136,9 @@ fn tabs_are_found_by_title_or_workspace(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_running_extensions_commands_are_rows_and_a_stopped_ones_are_not(cx: &mut TestAppContext) {
     use crate::features::extensions::registry::PackageState;
-    use crate::features::extensions::testing::{Scratch, init, install, state, wait};
+    use crate::features::extensions::testing::{
+        Scratch, develop, init, install, settle, state, wait,
+    };
     use gpui_kit::AppContext as _;
 
     let scratch = Scratch::new("palette-rows");
@@ -157,7 +159,7 @@ fn a_running_extensions_commands_are_rows_and_a_stopped_ones_are_not(cx: &mut Te
     };
     let (_, cx) = cx.add_window_view(|window, cx| PaletteView::new(input(), window, cx));
     // The rows a palette opened now shows for `query`, as (title, group,
-    // action).
+    // what marks it, action).
     let rows = |query: &str, cx: &mut VisualTestContext| {
         cx.update(|window, cx| {
             let view = cx.new(|cx| PaletteView::new(input(), window, cx));
@@ -168,7 +170,10 @@ fn a_running_extensions_commands_are_rows_and_a_stopped_ones_are_not(cx: &mut Te
                 this.rows
                     .iter()
                     .filter(|row| matches!(row.action, PaletteAction::ExtensionCommand { .. }))
-                    .map(|row| (row.title.clone(), row.group.clone(), row.action.clone()))
+                    .map(|row| {
+                        let (title, group) = (row.title.clone(), row.group.clone());
+                        (title, group, row.meta.clone(), row.action.clone())
+                    })
                     .collect::<Vec<_>>()
             })
         })
@@ -189,6 +194,7 @@ fn a_running_extensions_commands_are_rows_and_a_stopped_ones_are_not(cx: &mut Te
     let row = (
         "Hello: Say hello".to_string(),
         "Extensions".to_string(),
+        String::new(),
         action,
     );
     assert_eq!(rows("say hello", cx), std::slice::from_ref(&row));
@@ -199,6 +205,30 @@ fn a_running_extensions_commands_are_rows_and_a_stopped_ones_are_not(cx: &mut Te
         state(&registry, "hello", cx) == Some(PackageState::Off)
     });
     assert!(rows("say hello", cx).is_empty());
+
+    // One in development says so.
+    develop(
+        root,
+        "mine",
+        &manifest.replace("hello\", \"name\": \"Hello", "mine\", \"name\": \"Mine"),
+        "",
+    );
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.set_dev_enabled(true, cx)));
+    settle(cx);
+    wait(cx, "running", |cx| {
+        state(&registry, "dev/mine", cx) == Some(PackageState::Running)
+    });
+    let action = PaletteAction::ExtensionCommand {
+        extension: "dev/mine".into(),
+        command: "say-hello".into(),
+    };
+    let row = (
+        "Mine: Say hello".to_string(),
+        "Extensions".to_string(),
+        "in development".to_string(),
+        action,
+    );
+    assert_eq!(rows("", cx), [row]);
 }
 
 /// Every category can be reached by the pointer, whatever the size.

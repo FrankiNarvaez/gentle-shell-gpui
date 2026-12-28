@@ -125,6 +125,23 @@ pub(crate) mod testing {
         dir
     }
 
+    /// [`install`], into the development folder.
+    pub(crate) fn develop(root: &Path, id: &str, manifest: &str, main: &str) -> PathBuf {
+        let dir = root.join("user-extensions-dev").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("extension.json"), manifest).unwrap();
+        std::fs::write(dir.join("main.js"), main).unwrap();
+        dir
+    }
+
+    /// Two looks at the development folder: what is in it now counts.
+    pub(crate) fn settle(cx: &mut VisualTestContext) {
+        for _ in 0..2 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+    }
+
     /// Saves packages `ids` of data folder `root` as enabled, with the
     /// digests of their files now, as enabling them would.
     pub(crate) fn enable_in_settings(root: &Path, ids: &[&str]) {

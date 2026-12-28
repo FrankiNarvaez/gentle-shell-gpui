@@ -66,7 +66,30 @@ gentle.on('command', ({ id }) => {
 
 **4. Try it**: open the palette (⌘K) and run **Hello: Say hello**.
 
-**5. Edit and enable again.** Enabling is bound to the package's content (a digest of `extension.json` and every `.js` file). After you change any of them, the next time the app reads the folder (when it starts, or when Configuration → Extensions reloads it) the extension stops and waits until you enable it again. Enabling reads the files afresh, so it runs what you just saved.
+**5. Edit and enable again.** Enabling is bound to the package's content (a digest of `extension.json` and every `.js` file). After you change any of them, the next time the app reads the folder (when it starts, or when Configuration → Extensions reloads it) the extension stops and waits until you enable it again. Enabling reads the files afresh, so it runs what you just saved. To skip this while you write one, use [development mode](#development-mode).
+
+## Development mode
+
+For writing an extension without enabling it again after each edit. It has a folder of its own, next to the installed one: `<app data>/user-extensions-dev/`, laid out the same way (`user-extensions-dev/<id>/extension.json` and `main.js`).
+
+**Turn it on** in Configuration → Extensions → Development mode. That is one consent for the folder: **everything in it runs**, now and each time it changes, without asking again, until you turn it off in the same place. Put only code you trust there. It is off by default, it is remembered when the app restarts, and it never applies to installed extensions: those keep asking, one by one, each time their content changes. While it is off the app doesn't look at the folder.
+
+**What a save does.** The app looks at the folder once a second. When it finds the same new content twice in a row (so a save in several writes counts once, about one or two seconds later):
+
+- That extension stops, its old thread ends, and it starts with the new code. The others go on. Its log starts again, with the line `reloaded: its files changed`. A thread that takes over 5 s to end shows as *not stopped*; the new code starts once it ends, never next to it.
+- If the content is broken, the extension stops and its card shows why: the problems of its `extension.json`, or the error `main.js` threw. The next good save starts it again.
+- One that the app disabled ([budgets](#budgets-what-disables-an-extension)) stays off until its files change, development mode is turned off and on, or the app restarts.
+- A package you take out of the folder stops.
+
+**What is the same as for an installed extension:** the manifest rules, the budgets, the storage limits, what it can and can't do, and the [size limits](#the-manifest-extensionjson) checked before anything runs (up to 4 MiB of `.js` files and 10,000 files and folders per package: keep `node_modules` and the like out of it; symbolic links are refused). Both kinds share the maximum of 16 active extensions; one of this folder that finds no place starts by itself once there is one.
+
+**What tells them apart:** the *Development* mark in Configuration and *in development* next to its commands in the palette. There is no switch per extension and no Remove, which would delete your sources.
+
+**The same id in both folders** is the installed extension's, whether it is enabled or not. The one in development is listed as rejected with that reason and doesn't run; remove the installed one, or change the id, and it starts.
+
+**Storage** survives every reload, turning development mode off and restarting the app. It lives apart, in `<app data>/user-extension-dev-data/<id>/`, so installing the extension later starts with empty storage. The app never deletes it: to start afresh, turn development mode off and delete that folder.
+
+When it is ready, move its folder to `user-extensions/`, reload, and enable it.
 
 ## The manifest: `extension.json`
 
@@ -290,7 +313,7 @@ Colors are `'#rgb'`, `'#rrggbb'`, `'#rrggbbaa'`, `'rgb(…)'`, `'rgba(…)'` or 
 
 - **Log:** `gentle.log(...)` writes a line to the extension's log, shown in its details in Configuration → Extensions: the last 200 lines, each cut at 500 characters.
 - **Why it was disabled:** the same details show the status and the reason (the budget and the time measured, the error `main.js` threw, out of memory). A package that never loaded shows its manifest problems there.
-- **Iterate:** edit the files, then enable the extension again (its content changed). Keep the log on while developing; remove noisy lines before sharing.
+- **Iterate:** in [development mode](#development-mode) a save restarts the extension; an installed one must be enabled again (its content changed). Keep the log on while developing; remove noisy lines before sharing.
 - **Try without your real data:** start a separate app with `GENTLE_SHELL_GPUI_DATA_DIR=$(mktemp -d)` ([isolated testing](development.md#isolated-testing)).
 
 ## What will never be possible

@@ -2,7 +2,9 @@
 //! (docs/adr/0005-user-extensions.md): what the extensions folder holds,
 //! each package's state, a switch that asks before it enables one, Remove,
 //! and its details: commands, settings drawn from its manifest, why the app
-//! disabled it, the problems that keep it from loading and its log.
+//! disabled it, the problems that keep it from loading and its log. Below
+//! them, development mode: its one consent and the development folder's
+//! packages, which need no switch of their own.
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,6 +33,8 @@ const GUIDE: &str =
 enum Confirm {
     Enable(String),
     Remove(String),
+    /// Development mode.
+    Dev,
 }
 
 /// A setting's place: its extension and its key.
@@ -87,11 +91,23 @@ impl UserExtensions {
         cx.notify();
     }
 
+    /// Development mode's switch: off at once; on only once confirmed.
+    fn toggle_dev(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.confirm = on.then_some(Confirm::Dev);
+        if !on {
+            self.update_registry(cx, |r, cx| r.set_dev_enabled(false, cx));
+        }
+        cx.notify();
+    }
+
     /// The person answered the open question.
     fn answer(&mut self, yes: bool, cx: &mut Context<Self>) {
         match self.confirm.take() {
             Some(Confirm::Enable(id)) if yes => {
                 self.update_registry(cx, |r, cx| r.enable(&id, cx));
+            }
+            Some(Confirm::Dev) if yes => {
+                self.update_registry(cx, |r, cx| r.set_dev_enabled(true, cx));
             }
             Some(Confirm::Remove(id)) if yes => {
                 let removed = self.update_registry(cx, |r, cx| r.remove(&id, cx));
@@ -300,10 +316,17 @@ impl Render for UserExtensions {
             }
             None => (Vec::new(), None),
         };
-        let mut page = v_flex()
-            .gap_3()
-            .child(self.header(packages.is_empty(), folder, cx));
-        for package in &packages {
+        let mut page =
+            v_flex()
+                .gap_3()
+                .child(self.header(packages.iter().all(|p| p.dev), folder, cx));
+        for package in packages.iter().filter(|p| !p.dev) {
+            page = page.child(self.package(package, window, cx));
+        }
+        if let Some(registry) = self.registry.clone() {
+            page = page.child(self.development(registry.read(cx), cx));
+        }
+        for package in packages.iter().filter(|p| p.dev) {
             page = page.child(self.package(package, window, cx));
         }
         page
@@ -371,8 +394,55 @@ impl UserExtensions {
         )
     }
 
+    /// Development mode: its switch, the question it asks, and while it is
+    /// on its folder.
+    fn development(&self, registry: &Registry, cx: &Context<Self>) -> Div {
+        let text = |key: &'static str| language::text(cx, key);
+        let (on, folder) = (registry.dev_enabled(), registry.dev_dir());
+        section_described(
+            IconName::Code,
+            text("settings.user_extensions.dev.section"),
+            text("settings.user_extensions.dev.intro"),
+        )
+        .child(setting(
+            text("settings.user_extensions.dev.enable"),
+            Some(text("settings.user_extensions.dev.enable_why").into()),
+            div()
+                .debug_selector(|| "user-extensions-dev-toggle".into())
+                .child(switch(
+                    "user-extensions-dev-switch",
+                    on,
+                    cx.listener(|this, on: &bool, _, cx| this.toggle_dev(*on, cx)),
+                )),
+        ))
+        .when(self.confirm == Some(Confirm::Dev), |section| {
+            section.child(self.ask(
+                "dev",
+                text("settings.user_extensions.dev.ask"),
+                None,
+                text("settings.user_extensions.dev.ask_body"),
+                (text("settings.user_extensions.dev.confirm"), true),
+                cx,
+            ))
+        })
+        .when(on, |section| {
+            section.child(
+                actions().child(
+                    ActionButton::new("user-extensions-dev-folder")
+                        .debug_selector(|| "user-extensions-dev-folder".into())
+                        .secondary()
+                        .small()
+                        .icon(Icon::new(IconName::FolderOpen))
+                        .label(text("settings.user_extensions.dev.open_folder"))
+                        .on_click(move |_, _, cx| cx.open_with_system(&folder)),
+                ),
+            )
+        })
+    }
+
     /// One package: its name, version, state and description; the switch,
-    /// details and Remove; the question asked about it; its details.
+    /// details and Remove (one in development has only its details, and its
+    /// mark); the question asked about it; its details.
     fn package(&mut self, p: &PackageView, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let id = p.id.clone();
         let open = self.open.contains(&id);
@@ -420,6 +490,19 @@ impl UserExtensions {
                                     .children(p.version.clone().map(|version| {
                                         div().text_xs().text_color(ui::faint()).child(version)
                                     }))
+                                    .when(p.dev, |line| {
+                                        let selector = format!("user-extension-dev-{id}");
+                                        line.child(
+                                            ui::chip(
+                                                language::text(
+                                                    cx,
+                                                    "settings.user_extensions.dev.chip",
+                                                ),
+                                                ui::info(),
+                                            )
+                                            .debug_selector(move || selector),
+                                        )
+                                    })
                                     .child(
                                         ui::chip(state, color)
                                             .debug_selector(move || state_selector),
@@ -434,18 +517,22 @@ impl UserExtensions {
                             .flex_none()
                             .gap_1()
                             .items_center()
-                            .child(
-                                div().debug_selector(move || toggle_selector).child(
-                                    switch(
-                                        SharedString::from(format!("user-extension-switch-{id}")),
-                                        running,
-                                        cx.listener(move |this, on: &bool, _, cx| {
-                                            this.toggle(&target, *on, cx)
-                                        }),
-                                    )
-                                    .disabled(rejected),
-                                ),
-                            )
+                            .when(!p.dev, |controls| {
+                                controls.child(
+                                    div().debug_selector(move || toggle_selector).child(
+                                        switch(
+                                            SharedString::from(format!(
+                                                "user-extension-switch-{id}"
+                                            )),
+                                            running,
+                                            cx.listener(move |this, on: &bool, _, cx| {
+                                                this.toggle(&target, *on, cx)
+                                            }),
+                                        )
+                                        .disabled(rejected),
+                                    ),
+                                )
+                            })
                             .child(
                                 ActionButton::new(SharedString::from(format!(
                                     "user-extension-details-{id}"
@@ -472,27 +559,29 @@ impl UserExtensions {
                                     }
                                 })),
                             )
-                            .child(
-                                ActionButton::new(SharedString::from(format!(
-                                    "user-extension-remove-{id}"
-                                )))
-                                .debug_selector({
-                                    let id = id.clone();
-                                    move || format!("user-extension-remove-{id}")
-                                })
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Trash))
-                                .tooltip(language::text(cx, "settings.user_extensions.remove"))
-                                .on_click(cx.listener({
-                                    let id = id.clone();
-                                    move |this, _, _, cx| {
-                                        this.confirm = Some(Confirm::Remove(id.clone()));
-                                        this.remove_error = None;
-                                        cx.notify();
-                                    }
-                                })),
-                            ),
+                            .when(!p.dev, |controls| {
+                                controls.child(
+                                    ActionButton::new(SharedString::from(format!(
+                                        "user-extension-remove-{id}"
+                                    )))
+                                    .debug_selector({
+                                        let id = id.clone();
+                                        move || format!("user-extension-remove-{id}")
+                                    })
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Trash))
+                                    .tooltip(language::text(cx, "settings.user_extensions.remove"))
+                                    .on_click(cx.listener({
+                                        let id = id.clone();
+                                        move |this, _, _, cx| {
+                                            this.confirm = Some(Confirm::Remove(id.clone()));
+                                            this.remove_error = None;
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                            }),
                     ),
             );
         if let Some(question) = self.question(p, cx) {
@@ -523,25 +612,40 @@ impl UserExtensions {
     /// what goes.
     fn question(&self, p: &PackageView, cx: &mut Context<Self>) -> Option<Div> {
         let text = |key: &'static str| language::text(cx, key);
-        let (enable, title, body, yes, tint) = match &self.confirm {
+        let (enable, title, body, yes) = match &self.confirm {
             Some(Confirm::Enable(id)) if *id == p.id => (
                 true,
                 text("settings.user_extensions.enable.title").replace("{name}", &p.name),
                 text("settings.user_extensions.enable.body"),
                 text("settings.user_extensions.enable.confirm"),
-                ui::warning(),
             ),
             Some(Confirm::Remove(id)) if *id == p.id => (
                 false,
                 text("settings.user_extensions.remove.title").replace("{name}", &p.name),
                 text("settings.user_extensions.remove.body"),
                 text("settings.user_extensions.remove"),
-                ui::danger(),
             ),
             _ => return None,
         };
-        let changed = enable && p.state == PackageState::Changed;
-        let id = p.id.clone();
+        let changed = (enable && p.state == PackageState::Changed)
+            .then(|| text("settings.user_extensions.enable.changed"));
+        Some(self.ask(&p.id, title, changed, body, (yes, enable), cx))
+    }
+
+    /// A question about `id`: its `title`, `changed` (why it asks again) and
+    /// what a yes does; its buttons, `yes` (whether it enables something, or
+    /// else removes it) and Cancel.
+    fn ask(
+        &self,
+        id: &str,
+        title: String,
+        changed: Option<String>,
+        body: String,
+        (yes, enable): (String, bool),
+        cx: &Context<Self>,
+    ) -> Div {
+        let tint = if enable { ui::warning() } else { ui::danger() };
+        let id = id.to_string();
         let title_selector = format!("user-extension-question-{id}:{title}");
         let changed_selector = format!("user-extension-changed-{id}");
         let yes_selector = if enable {
@@ -549,59 +653,56 @@ impl UserExtensions {
         } else {
             format!("user-extension-confirm-remove-{id}")
         };
-        Some(
-            v_flex()
-                .gap_2()
-                .p_3()
-                .rounded_lg()
-                .bg(tint.opacity(0.08))
-                .child(
+        v_flex()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(tint.opacity(0.08))
+            .child(
+                div()
+                    .debug_selector(move || title_selector)
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ui::fg())
+                    .child(title),
+            )
+            .when_some(changed, |d, changed| {
+                d.child(
                     div()
-                        .debug_selector(move || title_selector)
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ui::fg())
-                        .child(title),
+                        .debug_selector(move || changed_selector)
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(changed),
                 )
-                .when(changed, |d| {
-                    d.child(
-                        div()
-                            .debug_selector(move || changed_selector)
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(text("settings.user_extensions.enable.changed")),
-                    )
-                })
-                .child(div().text_xs().text_color(ui::muted()).child(body))
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child({
-                            let button =
-                                ActionButton::new(SharedString::from(yes_selector.clone()))
-                                    .debug_selector(move || yes_selector)
-                                    .small()
-                                    .label(yes)
-                                    .on_click(cx.listener(|this, _, _, cx| this.answer(true, cx)));
-                            if enable {
-                                button.primary().icon(Icon::new(IconName::Check))
-                            } else {
-                                button.danger().icon(Icon::new(IconName::Trash))
-                            }
-                        })
-                        .child(
-                            ActionButton::new(SharedString::from(format!(
-                                "user-extension-cancel-{id}"
-                            )))
-                            .debug_selector(move || format!("user-extension-cancel-{id}"))
-                            .secondary()
+            })
+            .child(div().text_xs().text_color(ui::muted()).child(body))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child({
+                        let button = ActionButton::new(SharedString::from(yes_selector.clone()))
+                            .debug_selector(move || yes_selector)
                             .small()
-                            .label(text("settings.user_extensions.cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| this.answer(false, cx))),
-                        ),
-                ),
-        )
+                            .label(yes)
+                            .on_click(cx.listener(|this, _, _, cx| this.answer(true, cx)));
+                        if enable {
+                            button.primary().icon(Icon::new(IconName::Check))
+                        } else {
+                            button.danger().icon(Icon::new(IconName::Trash))
+                        }
+                    })
+                    .child(
+                        ActionButton::new(SharedString::from(format!(
+                            "user-extension-cancel-{id}"
+                        )))
+                        .debug_selector(move || format!("user-extension-cancel-{id}"))
+                        .secondary()
+                        .small()
+                        .label(language::text(cx, "settings.user_extensions.cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.answer(false, cx))),
+                    ),
+            )
     }
 
     /// Package `p`'s details: why it was disabled or can't load, its

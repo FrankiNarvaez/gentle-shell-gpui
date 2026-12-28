@@ -2,6 +2,7 @@
 //! consent of their own and restarted as they are edited. The poll runs on
 //! the test's clock.
 
+use super::super::testing::{develop as write, settle};
 use super::*;
 
 const POLL: Duration = Duration::from_secs(1);
@@ -12,14 +13,6 @@ const COUNT: &str = "
     gentle.storage.set('n', n);
     gentle.log('run ' + n);";
 
-fn write(root: &Path, id: &str, manifest: &str, main: &str) -> PathBuf {
-    let dir = root.join("user-extensions-dev").join(id);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("extension.json"), manifest).unwrap();
-    std::fs::write(dir.join("main.js"), main).unwrap();
-    dir
-}
-
 fn develop(root: &Path, id: &str, main: &str) -> PathBuf {
     write(root, id, &manifest(id, ""), main)
 }
@@ -28,12 +21,6 @@ fn develop(root: &Path, id: &str, main: &str) -> PathBuf {
 fn poll(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(POLL);
     draw(cx);
-}
-
-/// Long enough for an edit to be seen twice.
-fn settle(cx: &mut VisualTestContext) {
-    poll(cx);
-    poll(cx);
 }
 
 fn set_dev(registry: &Entity<Registry>, on: bool, cx: &mut VisualTestContext) {

@@ -608,7 +608,7 @@ pub(super) fn card_rows(card: BrowserCard, cx: &App) -> Vec<Row> {
 }
 
 /// The running user extensions' manifest commands, titled "*Extension*:
-/// *command*".
+/// *command*"; those of the development folder say so.
 pub(super) fn extension_rows(cx: &App) -> Vec<Row> {
     let group = language::text(cx, "palette.group.extensions");
     crate::features::extensions::palette_commands(cx)
@@ -616,7 +616,11 @@ pub(super) fn extension_rows(cx: &App) -> Vec<Row> {
         .map(|c| Row {
             icon: IconName::Puzzle,
             title: c.title,
-            meta: String::new(),
+            meta: if c.dev {
+                language::text(cx, "extensions.palette.dev")
+            } else {
+                String::new()
+            },
             detail: String::new(),
             group: group.clone(),
             action: PaletteAction::ExtensionCommand {

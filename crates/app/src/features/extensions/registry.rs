@@ -241,6 +241,8 @@ pub struct PaletteCommand {
     pub command: String,
     /// "*Extension name*: *command title*", in the interface language.
     pub title: String,
+    /// Its extension is in the development folder.
+    pub dev: bool,
 }
 
 /// The app's extensions. Views observe the entity (`cx.observe`): it
@@ -709,6 +711,7 @@ impl Registry {
                     title: format
                         .replace("{extension}", name)
                         .replace("{command}", c.title.get(&lang)),
+                    dev: id.starts_with(DEV_PREFIX),
                 })
             })
             .collect()

@@ -11,7 +11,7 @@ use super::UserExtensions;
 use crate::features::extensions::registry::{PackageState, Registry};
 use crate::features::extensions::saved::Reason;
 use crate::features::extensions::testing::{
-    Scratch, enable_in_settings, hold, init, install, state, wait,
+    Scratch, develop, enable_in_settings, hold, init, install, settle, state, wait,
 };
 use crate::shared::themes;
 
@@ -292,6 +292,61 @@ fn an_empty_folder_says_so(cx: &mut TestAppContext) {
     assert!(drawn(cx, "user-extensions-folder"));
 }
 
+/// Development mode is off until its own question is answered yes; then
+/// its packages show marked, with no switch to enable them and no Remove
+/// (it would delete the author's sources). Turning it off asks nothing.
+#[gpui::test]
+fn development_mode_asks_once_and_marks_its_packages(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("page-dev");
+    let root = scratch.path();
+    install(root, "inst", &manifest("inst", ""), "");
+    let dir = develop(root, "mine", &manifest("mine", ""), "");
+    let (registry, _page, cx) = open(cx, root);
+    wait(cx, "found", |cx| state(&registry, "inst", cx).is_some());
+    let on = |cx: &mut VisualTestContext| cx.update(|_, cx| registry.read(cx).dev_enabled());
+    assert!(!drawn(cx, "user-extensions-dev-folder"));
+
+    click(cx, "user-extensions-dev-toggle");
+    assert!(drawn(
+        cx,
+        "user-extension-question-dev:Turn on development mode?"
+    ));
+    assert!(!on(cx));
+    click(cx, "user-extension-cancel-dev");
+    assert!(!drawn(cx, "user-extension-confirm-enable-dev"));
+    assert!(!on(cx));
+
+    click(cx, "user-extensions-dev-toggle");
+    click(cx, "user-extension-confirm-enable-dev");
+    assert!(on(cx));
+    settle(cx);
+    wait(cx, "running", |cx| {
+        state(&registry, "dev/mine", cx) == Some(PackageState::Running)
+    });
+    assert!(drawn(cx, "user-extensions-dev-folder"));
+    assert!(drawn(cx, "user-extension-state-dev/mine:Running"));
+    assert!(drawn(cx, "user-extension-dev-dev/mine"));
+    assert!(drawn(cx, "user-extension-details-dev/mine"));
+    assert!(!drawn(cx, "user-extension-toggle-dev/mine"));
+    assert!(!drawn(cx, "user-extension-remove-dev/mine"));
+    // The installed one is as it was.
+    assert_eq!(state(&registry, "inst", cx), Some(PackageState::Off));
+    assert!(drawn(cx, "user-extension-toggle-inst"));
+    assert!(drawn(cx, "user-extension-remove-inst"));
+    assert!(!drawn(cx, "user-extension-dev-inst"));
+
+    std::fs::write(dir.join("extension.json"), manifest("other", "")).unwrap();
+    settle(cx);
+    wait(cx, "rejected", |cx| {
+        drawn(cx, "user-extension-state-dev/mine:Can't load")
+    });
+
+    click(cx, "user-extensions-dev-toggle");
+    assert!(!on(cx));
+    assert!(!drawn(cx, "user-extension-details-dev/mine"));
+    assert!(dir.exists());
+}
+
 /// The state, the switch, details and Remove stay inside a narrow or wide
 /// window at 80, 100 and 150 % interface size, with the details open.
 #[gpui::test]
@@ -306,8 +361,14 @@ fn a_package_row_fits_at_any_size(cx: &mut TestAppContext) {
         { "id": "volume", "type": "number", "title": "Volume", "min": 0, "max": 100, "default": 50 }
     ]"#;
     install(root, "wide", &manifest("wide", decls), "");
+    develop(root, "mine", &manifest("mine", decls), "");
     let (registry, _page, cx) = open(cx, root);
     wait(cx, "found", |cx| state(&registry, "wide", cx).is_some());
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.set_dev_enabled(true, cx)));
+    settle(cx);
+    wait(cx, "running", |cx| {
+        state(&registry, "dev/mine", cx) == Some(PackageState::Running)
+    });
     click(cx, "user-extension-details-wide");
     click(cx, "user-extension-toggle-wide");
     for width in [360., 960.] {
@@ -326,6 +387,11 @@ fn a_package_row_fits_at_any_size(cx: &mut TestAppContext) {
                 "user-extension-setting-wide-greeting",
                 "user-extension-setting-wide-volume",
                 "user-extensions-folder",
+                "user-extensions-dev-toggle",
+                "user-extensions-dev-folder",
+                "user-extension-state-dev/mine:Running",
+                "user-extension-dev-dev/mine",
+                "user-extension-details-dev/mine",
             ] {
                 let bounds = cx
                     .debug_bounds(selector)
