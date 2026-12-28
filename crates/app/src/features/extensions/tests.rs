@@ -875,6 +875,142 @@ fn enabling_a_17th_is_refused_and_changes_nothing(cx: &mut TestAppContext) {
     assert!(!refused(cx));
 }
 
+/// Turning the 16 active extensions off and on again, three times while
+/// their threads don't end, is never refused and never has more than 16
+/// threads; a 17th is still refused and changes nothing. Once the threads
+/// end, the 16 run again.
+#[gpui::test]
+fn burst_disable_enable_at_the_limit(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-limit-burst");
+    let root = scratch.path();
+    let ids = install_many(root, 17);
+    let first: Vec<&str> = ids[..16].iter().map(String::as_str).collect();
+    enable_in_settings(root, &first);
+    let (registry, cx) = setup(cx, root);
+    wait(cx, "16 running", |cx| running(&registry, &ids[..16], cx));
+    let data = root.join("user-extension-data");
+    let held: Vec<_> = ids[..16].iter().map(|id| hold(&data.join(id))).collect();
+
+    for _ in 0..3 {
+        for id in &ids[..16] {
+            cx.update(|_, cx| registry.update(cx, |r, cx| r.disable(id, cx)));
+        }
+        draw(cx);
+        assert_eq!(live(&registry, cx), 16);
+        for id in &ids[..16] {
+            cx.update(|_, cx| registry.update(cx, |r, cx| r.enable(id, cx)));
+        }
+        // A refused one isn't saved as enabled.
+        wait(cx, "the 16 enabled again", |_| {
+            ids[..16]
+                .iter()
+                .all(|id| saved(root, id)["enabled"] == json!(true))
+        });
+        assert!(live(&registry, cx) <= 16);
+    }
+
+    let settings = std::fs::read(root.join("settings.json")).unwrap();
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("ext-17", cx)));
+    wait(cx, "refused", |cx| {
+        view(&registry, "ext-17", cx).unwrap().refused
+    });
+    assert_eq!(std::fs::read(root.join("settings.json")).unwrap(), settings);
+    assert!(!data.join("ext-17").exists());
+    assert_eq!(live(&registry, cx), 16);
+
+    drop(held);
+    wait(cx, "the 16 running again", |cx| {
+        running(&registry, &ids[..16], cx) && live(&registry, cx) == 16
+    });
+}
+
+/// Turning an extension whose thread doesn't end off and on, and reloading,
+/// three times, starts exactly one fresh runtime once the thread ends.
+#[gpui::test]
+fn disable_enable_cycle_starts_exactly_one_runtime(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-cycle");
+    let root = scratch.path();
+    // Each runtime counts itself in its storage, saved as it stops.
+    let code = "
+        const runs = (gentle.storage.get('runs') ?? 0) + 1;
+        gentle.storage.set('runs', runs);
+        gentle.log('run ' + runs);";
+    install(root, "cycle", &manifest("cycle", ""), code);
+    let data = root.join("user-extension-data").join("cycle");
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "cycle", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "cycle", cx);
+    logged(&registry, "cycle", "run 1", cx);
+
+    let held = hold(&data);
+    for _ in 0..3 {
+        cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("cycle", cx)));
+        cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("cycle", cx)));
+        wait(cx, "enabled again", |_| {
+            saved(root, "cycle")["enabled"] == json!(true)
+        });
+        cx.update(|_, cx| registry.update(cx, |r, cx| r.reload(cx)));
+        draw(cx);
+        assert_eq!(live(&registry, cx), 1);
+    }
+
+    drop(held);
+    wait(cx, "a fresh runtime", |cx| {
+        view(&registry, "cycle", cx).is_some_and(|p| p.logs == ["run 2"])
+    });
+    assert_eq!(state(&registry, "cycle", cx), Some(PackageState::Running));
+    assert_eq!(live(&registry, cx), 1);
+
+    // Stopped, it saves its count: one runtime ran after the first.
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("cycle", cx)));
+    wait(cx, "its thread ended", |cx| live(&registry, cx) == 0);
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(data.join("storage.json")).unwrap()).unwrap();
+    assert_eq!(stored, json!({ "runs": 2 }));
+}
+
+/// Removing an extension whose start waits for its thread to end cancels
+/// that start: its storage is deleted once the thread ends, and nothing
+/// starts.
+#[gpui::test]
+fn remove_cancels_pending_start_and_deletes(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-remove-pending-start");
+    let root = scratch.path();
+    let code = "gentle.storage.set('n', 1);";
+    let package = install(root, "pend", &manifest("pend", ""), code);
+    let data = root.join("user-extension-data").join("pend");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("storage.json"), r#"{"n":0}"#).unwrap();
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "pend", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "pend", cx);
+
+    let held = hold(&data);
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("pend", cx)));
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("pend", cx)));
+    wait(cx, "enabled again", |_| {
+        saved(root, "pend")["enabled"] == json!(true)
+    });
+    let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("pend", cx)));
+    assert_eq!(removed, Ok(()));
+    draw(cx);
+    assert!(!package.exists());
+    assert!(data.join("storage.json").exists());
+    assert_eq!(live(&registry, cx), 1);
+
+    drop(held);
+    wait(cx, "its thread ended and its storage deleted", |cx| {
+        live(&registry, cx) == 0 && !data.exists()
+    });
+    // A start would run as the thread's end is handled, with the deletion,
+    // and leave a live thread.
+    draw(cx);
+    assert_eq!(live(&registry, cx), 0);
+    assert!(!data.exists());
+    assert!(view(&registry, "pend", cx).is_none());
+    assert_eq!(saved(root, "pend"), Value::Null);
+}
+
 /// A setting is checked against its declaration, saved and sent; the
 /// interface language reaches every running extension.
 #[gpui::test]
