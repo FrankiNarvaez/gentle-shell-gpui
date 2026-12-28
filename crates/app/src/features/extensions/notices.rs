@@ -27,7 +27,7 @@ fn selector(key: &NoticeKey, part: &str) -> String {
 
 /// Who sent it, the title and the close button.
 fn header(entry: &Entry, registry: &Entity<Registry>, large: bool, cx: &App) -> Div {
-    let key = entry.key.clone();
+    let (key, revision) = (entry.key.clone(), entry.revision);
     let name = registry.read(cx).name(&key.extension, cx);
     let close = SharedString::from(language::text(cx, "ui.close"));
     let close = {
@@ -40,7 +40,7 @@ fn header(entry: &Entry, registry: &Entity<Registry>, large: bool, cx: &App) -> 
             .tooltip(close)
             .debug_selector(move || selector)
             .on_click(move |_, _, cx| {
-                registry.update(cx, |r, cx| r.dismiss(&key, cx));
+                registry.update(cx, |r, cx| r.dismiss(&key, revision, cx));
             })
     };
     let title = div()
@@ -83,14 +83,14 @@ fn actions(entry: &Entry, registry: &Entity<Registry>) -> Option<Div> {
             .gap_2()
             .children(entry.notice.actions.iter().map(|action| {
                 let (key, id) = (entry.key.clone(), action.id.clone());
-                let registry = registry.clone();
+                let (registry, revision) = (registry.clone(), entry.revision);
                 let selector = selector(&key, &format!("-action-{id}"));
                 ActionButton::new(SharedString::from(selector.clone()))
                     .small()
                     .label(SharedString::from(action.label.clone()))
                     .debug_selector(move || selector)
                     .on_click(move |_, _, cx| {
-                        registry.update(cx, |r, cx| r.choose(&key, &id, cx));
+                        registry.update(cx, |r, cx| r.choose(&key, revision, &id, cx));
                     })
             }))
     })
@@ -123,14 +123,14 @@ pub fn center_card(
     cx: &App,
 ) -> AnyElement {
     let selector = selector(&entry.key, "");
-    let key = entry.key.clone();
+    let (key, revision) = (entry.key.clone(), entry.revision);
     let dismiss = registry.clone();
     let card = ui::island(cx)
         .occlude()
         .key_context(NOTICE_CONTEXT)
         .track_focus(focus)
         .on_action(move |_: &DismissNotice, _, cx| {
-            dismiss.update(cx, |r, cx| r.dismiss(&key, cx));
+            dismiss.update(cx, |r, cx| r.dismiss(&key, revision, cx));
         })
         .min_w(rems(20.))
         .max_w(rems(28.))

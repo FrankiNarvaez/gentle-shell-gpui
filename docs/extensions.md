@@ -134,7 +134,7 @@ the folder "Hello" must be named after the extension id "hello"
 | Call | What it does |
 | --- | --- |
 | `gentle.after(ms, fn)` → id | Calls `fn` once after `ms`. Throws a `TypeError` when `ms` isn't a number or `fn` isn't a function. |
-| `gentle.every(ms, fn)` → id | Calls `fn` every `ms`. Ticks missed while the extension was busy are not replayed. Throws as `after` does. |
+| `gentle.every(ms, fn)` → id | Calls `fn` every `ms`. Ticks missed while the extension was busy are not replayed; one that runs late doesn't move the next. Throws as `after` does. |
 | `gentle.cancel(id)` | Stops a timer. An id that isn't a live timer's does nothing. |
 | `gentle.on(event, fn)` | Listens to an [event](#events). Throws a `TypeError` for an unknown event or when `fn` isn't a function. |
 | `gentle.storage.get(key)` | The stored JSON value, or nothing. |
@@ -153,7 +153,7 @@ A `storage` key that isn't a string throws a `TypeError` in `get`, `set` and `re
 
 One call may queue at most 256 notices, logs and other effects, and at most 256 KiB of their text; the rest is dropped with a line in the log. Log lines and error messages are cut to 500 characters.
 
-Timers: at most 64 live at once (one more throws a `RangeError`); a delay under 10 ms becomes 10 ms (negative and `NaN` too), and one over 2³¹−1 ms (about 24.8 days) becomes that. There is no `setTimeout`, `fetch`, `require` or `import`. Promises work; their jobs run on the extension's thread and count toward the call that queued them.
+Timers: at most 64 live at once (one more throws a `RangeError`); a delay under 10 ms becomes 10 ms (negative and `NaN` too), and one over 2³¹−1 ms (about 24.8 days) becomes that. The 10 ms minimum is on the period you ask for, not on the time between two calls: a repeating timer keeps its cadence, so after a late call the next may come sooner than `ms` later. There is no `setTimeout`, `fetch`, `require` or `import`. Promises work; their jobs run on the extension's thread and count toward the call that queued them.
 
 ### Events
 
@@ -281,7 +281,7 @@ Colors are `'#rgb'`, `'#rrggbb'`, `'#rrggbbaa'`, `'rgb(…)'`, `'rgba(…)'` or 
 | Rule | Effect |
 | --- | --- |
 | Per frame | At most 12,000 shapes, 4,000 glows in at most 32 different color and alpha levels, 4,000 text characters in at most 128 different character, size and weight combinations, 128 lines, polylines and paths, and 8,192 path points; every number finite and within ±10¹². A frame past any of these is not drawn and the log says which limit it broke. |
-| Pace | The next frame comes no sooner than 4× the longer of the last frame's CPU time and the time the app took to paint it, between 16 ms and 1 s. |
+| Pace | The next frame comes no sooner than 4× the longer of the last frame's CPU time and the time the app took to paint it, between 16 ms and 1 s; playing again doesn't skip that wait. |
 | Slow to paint | If painting one frame takes the app over 16 ms three times within 60 s, that overlay stops and the log says so; the extension keeps running. |
 | One overlay at a time | Another extension's `play` waits until the current one ends. Its `ms`, and `t`, start when it shows. It plays in the active window. |
 | Nobody can see it | When the window isn't focused (and the person didn't ask animations to keep running) or motion is reduced, the canvas draws one still frame (`g.moving` is `false`) and then nothing, as the theme backgrounds do. |
