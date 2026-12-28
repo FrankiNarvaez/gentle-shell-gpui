@@ -261,10 +261,6 @@ impl Registry {
 }
 
 /// The API Configuration's Extensions page uses.
-#[allow(
-    dead_code,
-    reason = "Configuration's Extensions page comes in the next PR; tests use it meanwhile"
-)]
 impl Registry {
     /// The folder packages are found in (`<app data>/user-extensions`),
     /// created at the first scan when missing.
