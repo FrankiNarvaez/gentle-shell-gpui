@@ -1139,3 +1139,52 @@ fn remembered_revisions_are_bounded_and_a_forgotten_notice_keeps_its_events() {
     assert!(revisions.replaced("n", old));
     assert!(!revisions.replaced("n", new));
 }
+
+/// Playing an overlay again, or a new one after it ended, doesn't bring the
+/// next frame forward: it still waits for the last one's cost.
+#[test]
+fn playing_again_keeps_the_wait_the_last_frame_earned() {
+    let dir = Scratch::new("overlay-pace");
+    let code = "
+        gentle.canvas.draw(g => g.rect(0, 0, 10, 10, '#fff'));
+        gentle.on('command', () => gentle.overlay.play(60000));
+        gentle.overlay.play(60000);";
+    with_worker(code, dir.path(), |worker, shared| {
+        let canvas = |worker: &mut Worker, width, height, moving| {
+            lock(&shared.latest).canvas = Some(Canvas {
+                width,
+                height,
+                moving,
+            });
+            worker.read_canvas();
+        };
+        let play = |worker: &mut Worker| {
+            worker.call(Call::Event("command"), |engine| {
+                engine.emit("command", &json!({ "id": "play" }))
+            });
+        };
+        canvas(worker, 100., 80., true);
+        // The first one draws at once.
+        assert!(worker.frame_due(worker.now()));
+        worker.draw(worker.now());
+        // As after a frame that cost 250 ms of CPU.
+        let next = worker.now() + 1000 * MS;
+        worker.next_frame = next;
+
+        let started = worker.overlay.as_ref().unwrap().started;
+        play(worker);
+        assert!(worker.overlay.as_ref().unwrap().started > started);
+        assert_eq!(worker.next_frame, next, "playing again");
+        assert!(!worker.frame_due(next - MS));
+        assert!(worker.frame_due(next));
+
+        // It ends, the app takes its canvas away, and another one plays.
+        worker.expire_overlay(worker.now() + 60_000 * MS);
+        assert!(worker.overlay.is_none());
+        canvas(worker, 0., 0., false);
+        play(worker);
+        canvas(worker, 100., 80., true);
+        assert_eq!(worker.next_frame, next, "a new overlay");
+        assert!(worker.frame_due(next));
+    });
+}

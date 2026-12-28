@@ -435,6 +435,8 @@ struct Worker<'a> {
     due: VecDeque<u64>,
     canvas: Canvas,
     overlay: Option<Overlay>,
+    /// The soonest the next moving frame may be drawn: [`frame_interval`]
+    /// after the last one, whatever overlay or canvas it was for.
     next_frame: Duration,
     revisions: Revisions,
     /// The size a still frame was drawn at, while held still.
@@ -527,8 +529,8 @@ impl<'a> Worker<'a> {
 
     fn run(&mut self) {
         while !self.outbox.stopping() && !self.disabled {
+            self.read_canvas();
             let now = self.now();
-            self.read_canvas(now);
             let throttled = self.share.throttled(now);
             if !throttled {
                 self.step(now);
@@ -553,16 +555,13 @@ impl<'a> Worker<'a> {
     }
 
     /// The UI's latest canvas: a new size or holding still draws a still
-    /// frame again; moving again draws at once.
-    fn read_canvas(&mut self, now: Duration) {
+    /// frame again; moving again draws once the last frame's wait is over.
+    fn read_canvas(&mut self) {
         let Some(canvas) = lock(&self.outbox.shared.latest).canvas.take() else {
             return;
         };
         if canvas != self.canvas {
             self.still = None;
-        }
-        if canvas.moving && !self.canvas.moving {
-            self.next_frame = now;
         }
         self.canvas = canvas;
     }
@@ -853,8 +852,9 @@ impl<'a> Worker<'a> {
                         started: now,
                         ends: now + length,
                     });
+                    // `next_frame` stays: at most a second away, and past
+                    // when nothing was drawn lately.
                     self.still = None;
-                    self.next_frame = now;
                     outputs.push(Output::Overlay {
                         ms: length.as_millis() as u64,
                     });
