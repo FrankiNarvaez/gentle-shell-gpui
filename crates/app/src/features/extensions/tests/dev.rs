@@ -441,3 +441,131 @@ fn the_consent_and_settings_survive_a_restart(cx: &mut TestAppContext) {
     assert_eq!(live(&registry, cx), 0);
     assert!(view(&registry, "dev/late", cx).is_none(), "still polling");
 }
+
+/// Removing, enabling or turning off by an id of the development folder, or
+/// one that points into it, never deletes or changes the sources in it nor
+/// saves anything as an installed extension's.
+#[gpui::test]
+fn entry_points_given_dev_ids_keep_the_sources(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("dev-ids");
+    let root = scratch.path();
+    let dir = develop(root, "mine", COUNT);
+    let (registry, cx) = setup(cx, root);
+    consent(&registry, cx);
+    logged(&registry, "dev/mine", "run 1", cx);
+    let remove = |id: &str, cx: &mut VisualTestContext| {
+        let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove(id, cx)));
+        draw(cx);
+        removed
+    };
+    for id in [
+        "dev/mine",
+        "dev/../mine",
+        "../user-extensions-dev/mine",
+        "dev\\mine",
+        "dev/",
+    ] {
+        assert!(remove(id, cx).is_err(), "{id:?}");
+        cx.update(|_, cx| registry.update(cx, |r, cx| r.enable(id, cx)));
+    }
+    // These name installed packages, which don't exist.
+    assert_eq!(remove("mine", cx), Ok(()));
+    assert_eq!(remove("dev", cx), Ok(()));
+    settle(cx);
+    assert_eq!(
+        state(&registry, "dev/mine", cx),
+        Some(PackageState::Running)
+    );
+    assert_eq!(live(&registry, cx), 1);
+
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("dev/mine", cx)));
+    wait(cx, "it stopped", |cx| live(&registry, cx) == 0);
+    assert_eq!(std::fs::read_to_string(dir.join("main.js")).unwrap(), COUNT);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("extension.json")).unwrap(),
+        manifest("mine", "")
+    );
+    assert!(themes::read_key(&root.join("settings.json"), "extensions").is_none());
+}
+
+/// A content seen once and then back as it was, or a package missing from
+/// one look, restarts nothing.
+#[gpui::test]
+fn a_flip_back_or_one_missed_look_does_not_restart(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("dev-flip");
+    let root = scratch.path();
+    let dir = develop(root, "mine", COUNT);
+    let (registry, cx) = setup(cx, root);
+    consent(&registry, cx);
+    logged(&registry, "dev/mine", "run 1", cx);
+
+    std::fs::write(dir.join("main.js"), "gentle.log('other');").unwrap();
+    poll(cx);
+    std::fs::write(dir.join("main.js"), COUNT).unwrap();
+    settle(cx);
+    let away = root.join("away");
+    std::fs::rename(&dir, &away).unwrap();
+    poll(cx);
+    std::fs::rename(&away, &dir).unwrap();
+    settle(cx);
+    // A restart would have logged by now.
+    std::thread::sleep(50 * MS);
+    draw(cx);
+    assert_eq!(logs(&registry, "dev/mine", cx), ["run 1"]);
+    end_all(&registry, cx);
+}
+
+/// Looks that find nothing new notify nothing, with a package in each state
+/// that isn't running: rejected, disabled, not stopped with its next start
+/// waiting, and without a place.
+#[gpui::test]
+fn nothing_notifies_while_nothing_changes(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("dev-quiet");
+    let root = scratch.path();
+    let ids = install_many(root, 14);
+    let on: Vec<&str> = ids.iter().map(String::as_str).collect();
+    enable_in_settings(root, &on);
+    write(root, "bad", "{", "");
+    develop(root, "a-throws", "throw new Error('x');");
+    develop(root, "ok", "");
+    let stuck = develop(root, "stuck", "gentle.log('v1');");
+    develop(root, "zz", "");
+    let (registry, cx) = setup(cx, root);
+    wait(cx, "14 running", |cx| running(&registry, &ids, cx));
+    for id in &ids {
+        logged(&registry, id, "started", cx);
+    }
+    consent(&registry, cx);
+    // Its place goes to `stuck`.
+    wait(cx, "one threw", |cx| live(&registry, cx) == 15);
+    settle(cx);
+    logged(&registry, "dev/stuck", "v1", cx);
+    let held = hold(&root.join("user-extension-dev-data").join("stuck"));
+    std::fs::write(stuck.join("main.js"), "gentle.log('v2');").unwrap();
+    settle(cx);
+    cx.executor().advance_clock(STOP_WAIT);
+    wait_state(&registry, "dev/stuck", "not stopped", cx, |s| {
+        *s == PackageState::NotStopped
+    });
+    assert!(matches!(
+        state(&registry, "dev/bad", cx),
+        Some(PackageState::Rejected(_))
+    ));
+    assert!(matches!(
+        state(&registry, "dev/a-throws", cx),
+        Some(PackageState::Disabled(_))
+    ));
+    assert_eq!(
+        state(&registry, "dev/zz", cx),
+        Some(PackageState::OverLimit)
+    );
+
+    let version = |cx: &mut VisualTestContext| cx.update(|_, cx| registry.read(cx).version());
+    let before = version(cx);
+    for _ in 0..5 {
+        settle(cx);
+    }
+    assert_eq!(version(cx), before);
+    drop(held);
+    end_all(&registry, cx);
+}
