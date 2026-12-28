@@ -737,7 +737,46 @@ fn storage_deleted_in_place_is_off_the_ui_thread_and_a_start_waits_for_it(cx: &m
     cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("gone", cx)));
     logged(&registry, "gone", "n null", cx);
     assert!(!data.exists());
+    let logs = view(&registry, "gone", cx).unwrap().logs;
+    assert!(!logs.iter().any(|l| l == KEPT_STORAGE), "{logs:?}");
     end_all(&registry, cx);
+}
+
+const KEPT_STORAGE: &str = "its storage may hold data from the extension with this id that was removed: it could not be deleted";
+
+/// When the storage of a removed extension can be neither moved nor deleted,
+/// nor its deletion recorded for the next start, one added again under that
+/// id is told in its own log that it may be seeing it.
+#[cfg(unix)]
+#[gpui::test]
+fn a_start_over_storage_that_could_not_be_deleted_says_so_in_its_log(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("host-storage-kept");
+    let root = scratch.path();
+    let data = root.join("user-extension-data").join("gone");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("storage.json"), r#"{"n":1}"#).unwrap();
+    // A file where the removal area goes: nothing can be moved into it.
+    std::fs::write(root.join("user-extension-data").join(".removed"), "").unwrap();
+    let mode = |m| std::fs::set_permissions(&data, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    if std::fs::write(data.join("probe"), "").is_ok() {
+        mode(0o755);
+        eprintln!("skipped: this user writes into read-only folders");
+        return;
+    }
+    let (registry, cx) = setup(cx, root);
+    let removed = cx.update(|_, cx| registry.update(cx, |r, cx| r.remove("gone", cx)));
+    assert_eq!(removed, Ok(()));
+    let code = "gentle.log('n ' + JSON.stringify(gentle.storage.get('n') ?? null));";
+    install(root, "gone", &manifest("gone", ""), code);
+    enable(&registry, "gone", cx);
+    logged(&registry, "gone", "n 1", cx);
+    let logs = view(&registry, "gone", cx).unwrap().logs;
+    mode(0o755);
+    end_all(&registry, cx);
+    assert!(logs.iter().any(|l| l == KEPT_STORAGE), "{logs:?}");
 }
 
 /// What an earlier run moved aside to delete and didn't finish deleting is

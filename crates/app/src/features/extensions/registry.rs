@@ -215,6 +215,9 @@ pub struct Registry {
     /// The extension whose last enabling the limit refused.
     refused: Option<String>,
     after_end: HashMap<String, AfterEnd>,
+    /// Removed extensions whose storage had to be deleted in place: if it is
+    /// still there when one of that id starts, it couldn't be.
+    in_place: HashSet<String>,
     /// The last log of extensions that stopped.
     last_logs: HashMap<String, Vec<String>>,
     pub(super) notices: NoticeQueue,
@@ -328,6 +331,7 @@ impl Registry {
             discards: 0,
             refused: None,
             after_end: HashMap::new(),
+            in_place: HashSet::new(),
             last_logs: HashMap::new(),
             notices: NoticeQueue::default(),
             shown: HashMap::new(),
@@ -915,6 +919,7 @@ impl Registry {
             return true;
         };
         self.mark_pending(id);
+        self.in_place.insert(id.to_string());
         self.alive.insert(id.to_string());
         let (pump, ended, name) = (self.wake.clone(), self.ended_tx.clone(), id.to_string());
         cx.background_executor()
@@ -1034,16 +1039,21 @@ impl Registry {
         // A deletion that failed is given up here: at the next start it would
         // take what this runtime stores.
         clear_pending(&self.dirs.pending(&id));
+        let state_dir = self.dirs.data.join(&id);
+        let kept = self.in_place.remove(&id) && std::fs::symlink_metadata(&state_dir).is_ok();
         let (wake, woken) = async_channel::bounded(1);
         let ext = Extension::start(Start {
             manifest,
             code,
-            state_dir: self.dirs.data.join(&id),
+            state_dir,
             settings: self.stored_settings(&id),
             language: language::code(cx),
             app_start: self.app_start,
             wake,
         });
+        if kept {
+            ext.log("its storage may hold data from the extension with this id that was removed: it could not be deleted");
+        }
         // Its pings reach the pump; its channel closing means its thread
         // ended (storage saved), which a new start or a removal waits for.
         let thread = woken.clone();
