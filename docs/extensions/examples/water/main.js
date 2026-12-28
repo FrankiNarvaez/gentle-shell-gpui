@@ -1,3 +1,6 @@
+// @ts-check
+/// <reference path="../../gentle.d.ts" />
+
 // Water: an example reminder. A center notice every N minutes and a short
 // rain of drops on the canvas. Kept small on purpose; the built-in water
 // reminder in Configuration is separate and keeps its own schedule.

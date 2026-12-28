@@ -165,6 +165,16 @@ Timers: at most 64 live at once (one more fails); a delay under 10 ms becomes 10
 
 `command`, `action` and `dismissed` arrive in the order they happened. `settings` and `language` are state: changes that arrive while your code is busy become one event with the latest values, handled before the `command`, `action` and `dismissed` events still waiting. Events for a notice you have since replaced are dropped.
 
+### Types
+
+[`extensions/gentle.d.ts`](extensions/gentle.d.ts) declares `gentle` for TypeScript checking of plain JavaScript. It is **experimental**: it matches `"api": 0` as the app implements it today and may change without notice; the app never reads it. Copy it next to your `main.js` and start the file with `// @ts-check` and `/// <reference path="gentle.d.ts" />` (or use a `jsconfig.json` with `checkJs`), then check one extension at a time (each `main.js` runs on its own, so two checked together clash on their top-level names):
+
+```bash
+npx -y -p typescript@5 tsc --noEmit --allowJs --checkJs --lib es2020 main.js gentle.d.ts
+```
+
+The [examples](extensions/examples/) check cleanly this way.
+
 ## Budgets: what disables an extension
 
 Your code runs on its own thread, never on the window's: a slow extension never freezes the app. The supervisor measures the **CPU time of that thread** (not the clock on the wall, so a busy computer doesn't punish healthy code), including the host's work for the call (checking your notices and frames, running your promise jobs).

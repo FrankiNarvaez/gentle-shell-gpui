@@ -1,3 +1,6 @@
+// @ts-check
+/// <reference path="../../gentle.d.ts" />
+
 // Hello: a palette command that shows a corner notice with two actions and
 // counts the clicks in private storage.
 
