@@ -892,6 +892,7 @@
   "settings.user_extensions.dev.ask_body": "Todas las extensiones de la carpeta de desarrollo correrán dentro de la app, ahora y cada vez que cambien sus archivos, sin volver a preguntar. Pon ahí solo código en el que confías.",
   "settings.user_extensions.dev.confirm": "Activar",
   "settings.user_extensions.dev.open_folder": "Abrir carpeta de desarrollo",
+  "settings.user_extensions.dev.not_saved": "El modo de desarrollo está desactivado ahora, pero no se pudo guardar este cambio: volverá a estar activado la próxima vez que se inicie la app.",
   "settings.user_extensions.dev.chip": "Desarrollo",
   "settings.updates.waiting_for_tab": "Esperando que arranque la pestaña del agente…",
   "settings.updates.checking": "Buscando actualizaciones de Gentle Shell…",

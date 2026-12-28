@@ -258,6 +258,8 @@ pub struct Registry {
     saved: BTreeMap<String, Saved>,
     /// The person's consent to run what the development folder holds.
     dev_enabled: bool,
+    /// The same as the settings file has it, which the next start follows.
+    dev_saved: bool,
     /// Looks at the development folder while there is consent.
     dev_poll: Option<Task<()>>,
     /// What the last look found, by folder name.
@@ -399,6 +401,7 @@ impl Registry {
             packages: Vec::new(),
             saved,
             dev_enabled: dev.enabled,
+            dev_saved: dev.enabled,
             dev_poll: None,
             dev_seen: HashMap::new(),
             reloaded: HashSet::new(),
@@ -463,6 +466,12 @@ impl Registry {
     /// holds.
     pub fn dev_enabled(&self) -> bool {
         self.dev_enabled
+    }
+
+    /// Whether the person took that consent back and it couldn't be saved:
+    /// the next start will have it again.
+    pub fn dev_withdrawal_unsaved(&self) -> bool {
+        self.dev_saved && !self.dev_enabled
     }
 
     /// Gives or takes back the consent to run whatever the development
@@ -918,8 +927,9 @@ impl Registry {
     /// with the rest of its folder's, keeping the file's other keys. At once,
     /// as the app's other settings are, so two quick changes can't land
     /// swapped.
-    fn persist(&self, id: &str) {
-        let (key, value) = if id.starts_with(DEV_PREFIX) {
+    fn persist(&mut self, id: &str) {
+        let dev = id.starts_with(DEV_PREFIX);
+        let (key, value) = if dev {
             let settings = self.saved.iter().filter_map(|(id, saved)| {
                 let folder = id.strip_prefix(DEV_PREFIX)?;
                 (!saved.settings.is_empty()).then(|| (folder.to_string(), saved.settings.clone()))
@@ -936,8 +946,12 @@ impl Registry {
                 .filter(|(id, _)| !id.starts_with(DEV_PREFIX));
             (saved::KEY, saved::to_json(installed))
         };
-        if let Err(err) = themes::write_key(&self.dirs.settings, key, value) {
-            eprintln!("gentle-shell-gpui: could not save the extensions' state: {err}");
+        match themes::write_key(&self.dirs.settings, key, value) {
+            Ok(()) if dev => self.dev_saved = self.dev_enabled,
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!("gentle-shell-gpui: could not save the extensions' state: {err}");
+            }
         }
     }
 
@@ -1602,7 +1616,7 @@ impl Registry {
     /// How many extensions' threads haven't ended (as far as the pump knows),
     /// with those whose storage is being deleted in place.
     #[cfg(test)]
-    pub(super) fn live_threads(&self) -> usize {
+    pub(crate) fn live_threads(&self) -> usize {
         self.alive.len()
     }
 

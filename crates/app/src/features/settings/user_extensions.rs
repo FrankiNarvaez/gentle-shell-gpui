@@ -394,8 +394,8 @@ impl UserExtensions {
         )
     }
 
-    /// Development mode: its switch, the question it asks, and while it is
-    /// on its folder.
+    /// Development mode: its switch, that turning it off wasn't saved, the
+    /// question it asks, and while it is on its folder.
     fn development(&self, registry: &Registry, cx: &Context<Self>) -> Div {
         let text = |key: &'static str| language::text(cx, key);
         let (on, folder) = (registry.dev_enabled(), registry.dev_dir());
@@ -415,6 +415,12 @@ impl UserExtensions {
                     cx.listener(|this, on: &bool, _, cx| this.toggle_dev(*on, cx)),
                 )),
         ))
+        .when(registry.dev_withdrawal_unsaved(), |section| {
+            section.child(note(
+                Tone::Danger,
+                text("settings.user_extensions.dev.not_saved"),
+            ))
+        })
         .when(self.confirm == Some(Confirm::Dev), |section| {
             section.child(self.ask(
                 "dev",

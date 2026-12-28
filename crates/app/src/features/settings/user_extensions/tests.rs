@@ -347,6 +347,57 @@ fn development_mode_asks_once_and_marks_its_packages(cx: &mut TestAppContext) {
     assert!(dir.exists());
 }
 
+/// Turning development mode off when the settings can't be saved stops its
+/// extensions all the same, and the page says that it will be on again at
+/// the next start, until a change is saved.
+#[cfg(unix)]
+#[gpui::test]
+fn turning_development_mode_off_without_saving_it_says_so(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+
+    const NOT_SAVED: &str = "remote-error-detail:Development mode is off now, but this change couldn't be saved: it will be on again the next time the app starts.";
+    let scratch = Scratch::new("page-dev-unsaved");
+    let root = scratch.path();
+    develop(root, "mine", &manifest("mine", ""), "");
+    let (registry, _page, cx) = open(cx, root);
+    let set = |on: bool, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| registry.update(cx, |r, cx| r.set_dev_enabled(on, cx)));
+        settle(cx);
+    };
+    let consent = || themes::read_key(&root.join("settings.json"), "extensionsDev");
+    set(true, cx);
+    wait(cx, "running", |cx| {
+        state(&registry, "dev/mine", cx) == Some(PackageState::Running)
+    });
+    assert!(!drawn(cx, NOT_SAVED));
+
+    let mode = |m| std::fs::set_permissions(root, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    if std::fs::write(root.join("probe"), "").is_ok() {
+        mode(0o755);
+        eprintln!("skipped: this user writes into read-only folders");
+        return;
+    }
+    click(cx, "user-extensions-dev-toggle");
+    mode(0o755);
+    assert_eq!(consent().unwrap()["enabled"], json!(true), "it was saved");
+    assert_eq!(state(&registry, "dev/mine", cx), None);
+    wait(cx, "it stopped", |cx| {
+        cx.update(|_, cx| registry.read(cx).live_threads()) == 0
+    });
+    assert!(drawn(cx, NOT_SAVED));
+
+    set(true, cx);
+    wait(cx, "drawn", |_| true);
+    assert!(!drawn(cx, NOT_SAVED));
+    set(false, cx);
+    wait(cx, "it stopped again", |cx| {
+        cx.update(|_, cx| registry.read(cx).live_threads()) == 0
+    });
+    assert!(!drawn(cx, NOT_SAVED));
+    assert_eq!(consent().unwrap()["enabled"], json!(false));
+}
+
 /// The state, the switch, details and Remove stay inside a narrow or wide
 /// window at 80, 100 and 150 % interface size, with the details open.
 #[gpui::test]
