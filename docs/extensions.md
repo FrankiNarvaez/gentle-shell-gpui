@@ -72,7 +72,7 @@ gentle.on('command', ({ id }) => {
 
 For writing an extension without enabling it again after each edit. It has a folder of its own, next to the installed one: `<app data>/user-extensions-dev/`, laid out the same way (`user-extensions-dev/<id>/extension.json` and `main.js`).
 
-**Turn it on** in Configuration → Extensions → Development mode. That is one consent for the folder: **everything in it runs**, now and each time it changes, without asking again, until you turn it off in the same place. Put only code you trust there. It is off by default, it is remembered when the app restarts, and it never applies to installed extensions: those keep asking, one by one, each time their content changes. While it is off the app doesn't look at the folder.
+**Turn it on** in Configuration → Extensions → Development mode. That is one consent for the folder: **everything in it runs**, now and each time it changes, without asking again, until you turn it off in the same place (if that can't be saved, the extensions stop all the same and Configuration says that it will be on again at the next start). Put only code you trust there. It is off by default, it is remembered when the app restarts, and it never applies to installed extensions: those keep asking, one by one, each time their content changes. While it is off the app doesn't look at the folder.
 
 **What a save does.** The app looks at the folder once a second. When it finds the same new content twice in a row (so a save in several writes counts once, about one or two seconds later):
 
@@ -81,7 +81,7 @@ For writing an extension without enabling it again after each edit. It has a fol
 - One that the app disabled ([budgets](#budgets-what-disables-an-extension)) stays off until its files change, development mode is turned off and on, or the app restarts.
 - A package you take out of the folder stops.
 
-**What is the same as for an installed extension:** the manifest rules, the budgets, the storage limits, what it can and can't do, and the [size limits](#the-manifest-extensionjson) checked before anything runs (up to 4 MiB of `.js` files and 10,000 files and folders per package: keep `node_modules` and the like out of it; symbolic links are refused). Both kinds share the maximum of 16 active extensions; one of this folder that finds no place starts by itself once there is one.
+**What is the same as for an installed extension:** the manifest rules, the budgets, the storage limits, what it can and can't do, and the [size limits](#the-manifest-extensionjson) checked before anything runs (up to 4 MiB of `.js` files and 10,000 files and folders per package: keep `node_modules` and the like out of it; symbolic links are refused). Both kinds share the maximum of 16 active extensions; one of this folder that finds no place starts by itself once there is one. When the app starts, the installed ones take their places first; after that, any place that frees up (an installed one stops because its files changed, say) goes to a development one that is waiting. To free those places, turn development mode off.
 
 **What tells them apart:** the *Development* mark in Configuration and *in development* next to its commands in the palette. There is no switch per extension and no Remove, which would delete your sources.
 
