@@ -1244,7 +1244,12 @@ impl Registry {
     }
 
     /// Stops every extension: their threads save storage and end. For quit.
+    /// A start waiting for a thread to end is dropped, so none begins that
+    /// quit doesn't wait for; deletions waiting still run.
     pub(super) fn stop_all(&mut self, cx: &mut Context<Self>) -> (usize, Receiver<String>) {
+        for after in self.after_end.values_mut() {
+            after.start = None;
+        }
         let ids: Vec<String> = self.running.iter().map(|r| r.id.clone()).collect();
         for id in ids {
             self.stop(&id, cx);

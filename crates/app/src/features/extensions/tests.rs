@@ -1027,6 +1027,43 @@ fn remove_cancels_pending_start_and_deletes(cx: &mut TestAppContext) {
     assert_eq!(saved(root, "pend"), Value::Null);
 }
 
+/// Quitting drops a start that waits for a thread to end: once the thread
+/// ends nothing starts, so quit has no fresh runtime left to wait for.
+#[gpui::test]
+fn stop_all_cancels_a_pending_start(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-quit-pending-start");
+    let root = scratch.path();
+    install(
+        root,
+        "pend",
+        &manifest("pend", ""),
+        "gentle.log('started');",
+    );
+    let (registry, cx) = setup(cx, root);
+    wait_state(&registry, "pend", "found", cx, |s| *s == PackageState::Off);
+    enable(&registry, "pend", cx);
+    logged(&registry, "pend", "started", cx);
+
+    let held = hold(&root.join("user-extension-data").join("pend"));
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.disable("pend", cx)));
+    cx.update(|_, cx| registry.update(cx, |r, cx| r.enable("pend", cx)));
+    wait(cx, "enabled again", |_| {
+        saved(root, "pend")["enabled"] == json!(true)
+    });
+    assert_eq!(live(&registry, cx), 1);
+    let (alive, _) = cx.update(|_, cx| registry.update(cx, |r, cx| r.stop_all(cx)));
+    assert_eq!(alive, 1);
+
+    drop(held);
+    // A start would run as the thread's end is handled, and leave a live
+    // thread.
+    wait(cx, "its thread ended and nothing started", |cx| {
+        live(&registry, cx) == 0
+    });
+    draw(cx);
+    assert_eq!(live(&registry, cx), 0);
+}
+
 /// A setting is checked against its declaration, saved and sent; the
 /// interface language reaches every running extension.
 #[gpui::test]
