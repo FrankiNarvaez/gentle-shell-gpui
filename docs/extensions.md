@@ -2,6 +2,8 @@
 
 A user extension is a small JavaScript program the app runs for you: a reminder, a counter, a notice when something happens, a short animation over the window. This guide is for `"api": 0`, the first contract; the design and its evidence are in [ADR 0005](adr/0005-user-extensions.md). Ready-to-copy packages are in [`extensions/examples/`](extensions/examples/).
 
+> **Partly there.** This version finds packages and runs the ones already enabled, with their notices, storage and overlay. Still to come: Configuration → Extensions, which enables, sets up and removes them and shows their log, and extension commands in the palette. Until then nothing in the app enables a new package; the steps below that use either describe how it will work.
+
 > **Experimental.** `api: 0` may change: every breaking change raises the number, and the app explains a package written for another one.
 
 User extensions are not Gentle Shell's (Pi's) extensions. Those run inside each agent's process and talk to the agent; these run in the app and talk only to the app.
@@ -134,7 +136,7 @@ the folder "Hello" must be named after the extension id "hello"
 | Call | What it does |
 | --- | --- |
 | `gentle.after(ms, fn)` → id | Calls `fn` once after `ms`. |
-| `gentle.every(ms, fn)` → id | Calls `fn` every `ms`. Ticks missed while the extension was busy are not replayed. |
+| `gentle.every(ms, fn)` → id | Calls `fn` every `ms`. Ticks missed while the extension was busy are not replayed; one that runs late doesn't move the next. |
 | `gentle.cancel(id)` | Stops a timer. |
 | `gentle.on(event, fn)` | Listens to an [event](#events). |
 | `gentle.storage.get(key)` | The stored JSON value, or nothing. |
@@ -148,7 +150,7 @@ the folder "Hello" must be named after the extension id "hello"
 | `gentle.language` | The interface language code (`"en"`, `"es"`). |
 | `gentle.log(...values)` | A line in the extension's [log](#debugging). |
 
-Timers: at most 64 live at once (one more fails); a delay under 10 ms becomes 10 ms (negative and `NaN` too), and one over 2³¹−1 ms (about 24.8 days) becomes that. There is no `setTimeout`, `fetch`, `require` or `import`. Promises work; their jobs run on the extension's thread and count toward the call that queued them.
+Timers: at most 64 live at once (one more fails); a delay under 10 ms becomes 10 ms (negative and `NaN` too), and one over 2³¹−1 ms (about 24.8 days) becomes that. The 10 ms minimum is on the period you ask for, not on the time between two calls: a repeating timer keeps its cadence, so after a late call the next may come sooner than `ms` later. There is no `setTimeout`, `fetch`, `require` or `import`. Promises work; their jobs run on the extension's thread and count toward the call that queued them.
 
 ### Events
 
@@ -261,7 +263,7 @@ Colors are `'#rgb'`, `'#rrggbb'`, `'#rrggbbaa'`, `'rgb(…)'`, `'rgba(…)'` or 
 | Rule | Effect |
 | --- | --- |
 | Per frame | At most 12,000 shapes and 131,072 (2¹⁷) points; every number finite. |
-| Pace | The next frame comes no sooner than 4× the last frame's CPU time, between 16 ms and 1 s. |
+| Pace | The next frame comes no sooner than 4× the last frame's CPU time, between 16 ms and 1 s; playing again doesn't skip that wait. |
 | One overlay at a time | Another extension's `play` waits until the current one ends. Its `ms`, and `t`, start when it shows. It plays in the active window. |
 | Nobody can see it | When the window isn't focused (and the person didn't ask animations to keep running) or motion is reduced, the canvas draws one still frame (`g.moving` is `false`) and then nothing, as the theme backgrounds do. |
 

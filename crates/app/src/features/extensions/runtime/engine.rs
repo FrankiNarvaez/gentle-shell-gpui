@@ -132,12 +132,13 @@ impl Op {
 }
 
 /// `text`'s first `max` characters. One past the log's limit is kept, so
-/// the log still marks the line as cut.
-fn cut_chars(mut text: String, max: usize) -> String {
-    if let Some((at, _)) = text.char_indices().nth(max) {
-        text.truncate(at);
+/// the log still marks the line as cut. A cut text is a copy of its own, so
+/// the whole one's memory isn't held while it waits.
+fn cut_chars(text: String, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => text[..at].to_string(),
+        None => text,
     }
-    text
 }
 
 /// `value` as JSON (`JSON.stringify`); `None` when it has none (undefined,

@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 use super::localized::{self, Localized};
 use super::settings::{self, SettingDecl};
-use super::{required_id, text_value};
+use super::{is_valid_id, required_id, text_value};
 
 /// The only contract version this app runs (ADR 0005, `api: 0`).
 pub const API: u32 = 0;
@@ -96,26 +96,20 @@ impl Manifest {
         let description = obj
             .get("description")
             .map(|v| localized::parse(v, "description", 0, DESCRIPTION_MAX, &mut errors));
-        let commands = list(obj, "commands", COMMANDS_MAX, &mut errors)
+        let commands_list = list(obj, "commands", COMMANDS_MAX, &mut errors);
+        let commands = commands_list
             .iter()
             .enumerate()
             .filter_map(|(i, v)| parse_command(v, &format!("commands[{i}]"), &mut errors))
             .collect::<Vec<_>>();
-        duplicates(
-            commands.iter().map(|c| c.id.as_str()),
-            "commands",
-            &mut errors,
-        );
-        let settings = list(obj, "settings", SETTINGS_MAX, &mut errors)
+        duplicates(commands_list, "commands", &mut errors);
+        let settings_list = list(obj, "settings", SETTINGS_MAX, &mut errors);
+        let settings = settings_list
             .iter()
             .enumerate()
             .filter_map(|(i, v)| settings::parse_decl(v, &format!("settings[{i}]"), &mut errors))
             .collect::<Vec<_>>();
-        duplicates(
-            settings.iter().map(|s| s.id.as_str()),
-            "settings",
-            &mut errors,
-        );
+        duplicates(settings_list, "settings", &mut errors);
 
         if errors.is_empty() {
             Ok(Self {
@@ -198,15 +192,16 @@ fn parse_command(value: &Value, path: &str, errors: &mut Vec<String>) -> Option<
     (errors.len() == before).then_some(Command { id, title })
 }
 
-/// Report each id that appears again in a list.
-pub(super) fn duplicates<'a>(
-    ids: impl Iterator<Item = &'a str>,
-    list: &str,
-    errors: &mut Vec<String>,
-) {
-    let mut seen = HashSet::new();
-    for id in ids {
-        if !seen.insert(id) {
+/// Report once each valid id that more than one entry of a list has,
+/// whatever else is wrong with those entries.
+fn duplicates(entries: &[Value], list: &str, errors: &mut Vec<String>) {
+    let (mut seen, mut reported) = (HashSet::new(), HashSet::new());
+    for id in entries
+        .iter()
+        .filter_map(|entry| entry.get("id")?.as_str())
+        .filter(|id| is_valid_id(id))
+    {
+        if !seen.insert(id) && reported.insert(id) {
             errors.push(format!("{list}: duplicate id \"{id}\""));
         }
     }
@@ -379,6 +374,35 @@ mod tests {
                 "commands: duplicate id \"show\"".to_string(),
             ]
         );
+        // Compared even when another field of the entry is wrong, and each
+        // id reported once; ids that are wrong themselves are not compared.
+        assert_eq!(
+            errors(&with(
+                "commands",
+                json!([{ "id": "show", "title": "Show" }, { "id": "show" }]),
+            )),
+            [
+                "commands[1].title: missing",
+                "commands: duplicate id \"show\"",
+            ]
+        );
+        assert_eq!(
+            errors(&with(
+                "commands",
+                json!([{ "id": "a", "title": "A" }, { "id": "a", "title": "A" }, { "id": "a" }]),
+            )),
+            ["commands[2].title: missing", "commands: duplicate id \"a\""]
+        );
+        assert_eq!(
+            errors(&with(
+                "commands",
+                json!([{ "id": "Bad", "title": "A" }, { "id": "Bad", "title": "B" }]),
+            )),
+            [
+                format!("commands[0].id: {ID_RULE}"),
+                format!("commands[1].id: {ID_RULE}"),
+            ]
+        );
         let many: Vec<_> = (0..33)
             .map(|i| json!({ "id": format!("c{i}"), "title": "T" }))
             .collect();
@@ -403,6 +427,19 @@ mod tests {
             ]),
         ));
         assert_eq!(errs, ["settings: duplicate id \"on\""]);
+        assert_eq!(
+            errors(&with(
+                "settings",
+                json!([
+                    { "id": "on", "type": "toggle", "title": "On", "default": true },
+                    { "id": "on", "type": "toggle", "title": "Again" }
+                ]),
+            )),
+            [
+                "settings[1].default: missing",
+                "settings: duplicate id \"on\"",
+            ]
+        );
         let many: Vec<_> = (0..33)
             .map(|i| json!({ "id": format!("s{i}"), "type": "toggle", "title": "T", "default": true }))
             .collect();

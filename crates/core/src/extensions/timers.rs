@@ -7,6 +7,8 @@ use std::time::Duration;
 /// Live timers one extension may hold; `after`/`every` past it fails.
 pub const TIMERS_MAX: usize = 64;
 /// The shortest delay: shorter ones (and negative or NaN) are raised to it.
+/// It bounds the period asked for, not the time between two callbacks (see
+/// [`Timers::take_due`]).
 pub const TIMER_MIN: Duration = Duration::from_millis(10);
 /// The longest delay, as in browsers (2³¹−1 ms, about 24.8 days): longer
 /// ones (and infinity) are lowered to it, so the due instant can't overflow.
@@ -61,7 +63,9 @@ impl Timers {
 
     /// The timers due at `now`, earliest first. One-shot timers end;
     /// repeating ones move to their next tick after `now`, without replaying
-    /// ticks missed while the extension was busy or throttled.
+    /// ticks missed while the extension was busy or throttled. A tick taken
+    /// late doesn't move the ones after it, so the next may come sooner than
+    /// a period later.
     pub fn take_due(&mut self, now: Duration) -> Vec<u64> {
         let mut due: Vec<(Duration, u64)> = self
             .live
@@ -142,5 +146,15 @@ mod tests {
         assert_eq!(t.next_due(), Some(1_250 * MS));
         assert!(t.cancel(every));
         assert!(t.is_empty());
+    }
+
+    /// The minimum is on the period: a late tick doesn't push back the next.
+    #[test]
+    fn a_late_tick_keeps_the_cadence_so_the_next_may_come_sooner_than_10_ms() {
+        let mut t = Timers::default();
+        let every = t.add(Duration::ZERO, 10., true).unwrap();
+        assert_eq!(t.take_due(19 * MS), vec![every]);
+        assert_eq!(t.take_due(20 * MS), vec![every]);
+        assert_eq!(t.next_due(), Some(30 * MS));
     }
 }

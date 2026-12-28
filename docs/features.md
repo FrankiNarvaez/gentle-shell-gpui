@@ -12,7 +12,7 @@ Everything the Gentle Shell app does, screen by screen. The [README](../README.m
 | [Generative UI](#generative-ui) | Diagrams, panels, run plans, change review, sequence diagrams, data models, state machines, timelines and HTML pages. |
 | [Agents and control](#agents-and-control) | Agents, profiles, permissions, review mode, where agents run, providers, and usage. |
 | [Build, test and preview](#build-test-and-preview) | Gentle Design, the in-app browser, devices, Maestro and architecture docs. |
-| [Make it yours](#make-it-yours) | Configuration, themes, animated backgrounds, music, the water reminder and your own extensions. |
+| [Make it yours](#make-it-yours) | Configuration, themes, animated backgrounds, music, the water reminder and, in part, your own extensions. |
 | [Known gaps](#known-gaps) | What is missing or not tested yet. |
 
 <p align="center">
@@ -818,6 +818,8 @@ On by default; Configuration → Water reminder turns it off, changes how often 
 ---
 
 ### User extensions — Your own JavaScript, on its own thread
+
+> **Partly there.** This version finds packages and runs the ones already enabled, with their notices, storage and overlay, but nothing in the app enables one yet: their page in Configuration (today's Extensions page is for Gentle Shell's own) and their commands in the palette are still to come. What follows describes how it will work with both.
 
 Drop a folder with `extension.json` and `main.js` into `<app data>/user-extensions/` and the app runs it: timers, notices with actions, palette commands, settings drawn in Configuration, private storage and a short animation over the window. Not Gentle Shell's (Pi's) extensions: these run in the app, not in an agent. Author guide: [`extensions.md`](extensions.md); examples in [`extensions/examples/`](extensions/examples/).
 
