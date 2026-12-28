@@ -150,6 +150,9 @@ struct Shared {
     /// The latest settings, language and canvas the UI sent: state, not
     /// events, so the newest replaces any the thread hasn't read yet.
     latest: Mutex<Latest>,
+    /// Where tests hold the thread as it waits for room.
+    #[cfg(test)]
+    output_wait: tests::OutputWait,
 }
 
 #[derive(Default)]
@@ -181,6 +184,8 @@ impl Extension {
             frame: Mutex::new(None),
             logs: Mutex::new(LogRing::default()),
             latest: Mutex::new(Latest::default()),
+            #[cfg(test)]
+            output_wait: tests::OutputWait::default(),
         });
         let (events, events_rx) = async_channel::bounded(INPUT_QUEUE);
         let (outputs_tx, outputs) = async_channel::bounded(OUTPUT_QUEUE);
@@ -336,6 +341,8 @@ impl Outbox {
                         ));
                         break;
                     }
+                    #[cfg(test)]
+                    self.shared.output_wait.pass();
                     // `Extension::take` wakes this thread when it makes room.
                     std::thread::park_timeout(OUTPUT_WAIT - waited);
                 }

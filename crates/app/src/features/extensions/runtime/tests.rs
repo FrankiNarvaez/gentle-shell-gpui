@@ -2,8 +2,8 @@
 //! QuickJS, real files in temporary folders.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gentle_core::extensions::budget::{DRAW, HANDLER, SHARE_WINDOW};
@@ -337,9 +337,10 @@ fn tampering_and_malformed_operations_only_reach_the_log() {
         gentle.log('done');
     "#;
     let mut run = start(code, dir.path());
-    run.logged("done", 2000 * MS);
-    std::thread::sleep(50 * MS);
-    run.seen.extend(run.ext.take(256));
+    // The last output, so every one before it was taken too.
+    run.until("done", 2000 * MS, |seen| {
+        seen.contains(&Output::Log("done".to_string()))
+    });
     let logs = run.ext.logs();
     assert!(
         run.seen.iter().all(|o| matches!(o, Output::Log(_))),
@@ -587,6 +588,10 @@ fn a_canvas_held_still_draws_one_still_frame() {
         height: 80.,
         moving: false,
     });
+    wait_for("the frame of the new size", || {
+        run.ext.frame().is_some_and(|f| f.size == (120., 80.))
+    });
+    // Time enough for a frame too many to show.
     std::thread::sleep(300 * MS);
     let logs = run.ext.logs();
     assert_eq!(
@@ -736,24 +741,45 @@ fn events_settings_language_and_uptime_reach_the_extension() {
     });
 }
 
-/// Fills the output queue at load (255 lines and a play), then a timer's
-/// line waits for room: the thread sits in the output wait.
+/// Fills the output queue at load (255 lines and a play), then a command's
+/// line has to wait for room.
 const WAITING_FOR_ROOM: &str = "
     gentle.canvas.draw(g => g.rect(0, 0, 10, 10, '#fff'));
     gentle.overlay.play(60000);
-    for (let i = 0; i < 255; i++) gentle.log('fill ' + i);
-    gentle.after(10, () => gentle.log('waiting'));";
+    gentle.on('command', () => gentle.log('waiting'));
+    for (let i = 0; i < 255; i++) gentle.log('fill ' + i);";
+
+/// Where the thread passes each time it is about to park for room in the
+/// output queue, having seen no stop. A test holding `gate` holds it there.
+#[derive(Default)]
+pub(super) struct OutputWait {
+    passes: AtomicUsize,
+    gate: Mutex<()>,
+}
+
+impl OutputWait {
+    pub(super) fn pass(&self) {
+        self.passes.fetch_add(1, Ordering::SeqCst);
+        drop(lock(&self.gate));
+    }
+
+    fn passes(&self) -> usize {
+        self.passes.load(Ordering::SeqCst)
+    }
+}
 
 impl Running {
-    /// Until the thread waits for room for its `waiting` line, taking nothing.
-    fn waiting_for_room(&self) {
-        let started = Instant::now();
-        while !self.ext.logs().iter().any(|l| l == "waiting") {
-            assert!(started.elapsed() < 2000 * MS, "{:?}", self.ext.logs());
-            std::thread::sleep(2 * MS);
-        }
-        std::thread::sleep(50 * MS);
-        assert_eq!(self.ext.outputs.len(), OUTPUT_QUEUE);
+    /// Has the thread wait for room, taking nothing, and holds it there: it
+    /// parks once the returned gate is dropped, so whatever is sent before
+    /// that reaches it inside the wait.
+    fn waiting_for_room(&self) -> MutexGuard<'_, ()> {
+        wait_for("a full queue", || self.ext.outputs.len() == OUTPUT_QUEUE);
+        let wait = &self.ext.shared.output_wait;
+        assert_eq!(wait.passes(), 0);
+        let gate = lock(&wait.gate);
+        self.ext.send(Input::Command { id: "wait".into() });
+        wait_for("the output wait", || wait.passes() == 1);
+        gate
     }
 }
 
@@ -761,8 +787,9 @@ impl Running {
 fn stop_ends_the_thread_while_it_waits_for_room() {
     let dir = Scratch::new("stop-waiting");
     let run = start(WAITING_FOR_ROOM, dir.path());
-    run.waiting_for_room();
+    let gate = run.waiting_for_room();
     run.ext.stop();
+    drop(gate);
     run.ended_within(1000 * MS);
 }
 
@@ -770,48 +797,48 @@ fn stop_ends_the_thread_while_it_waits_for_room() {
 fn a_canvas_sent_while_it_waits_for_room_is_drawn() {
     let dir = Scratch::new("canvas-waiting");
     let run = start(WAITING_FOR_ROOM, dir.path());
-    run.waiting_for_room();
+    let gate = run.waiting_for_room();
     run.ext.send(Input::Canvas {
         width: 100.,
         height: 80.,
         moving: false,
     });
-    std::thread::sleep(50 * MS);
+    drop(gate);
+    // The canvas's wake went to the wait, which found no room and goes on.
+    wait_for("the wait to go on", || {
+        run.ext.shared.output_wait.passes() == 2
+    });
+    assert!(run.ext.frame().is_none());
     let _ = run.ext.take(OUTPUT_QUEUE);
-    let started = Instant::now();
-    while run.ext.frame().is_none() {
-        assert!(started.elapsed() < 1000 * MS, "{:?}", run.ext.logs());
-        std::thread::sleep(2 * MS);
-    }
+    wait_for("the frame", || run.ext.frame().is_some());
 }
 
+/// New settings and a new language wait together; the settings handler
+/// disables the extension, so the language never reaches it.
 #[test]
 fn nothing_runs_after_a_settings_call_disables_the_extension() {
     let dir = Scratch::new("settings-disables");
-    // Busy loading for 200 ms, so the settings and the language wait together.
     let code = "
         gentle.on('settings', () => { new Array(1e9).fill(1); });
-        gentle.on('language', () => gentle.log('language ran'));
-        const s = gentle.uptime(); while (gentle.uptime() - s < 200) {}";
-    let mut run = start(code, dir.path());
-    run.ext.send(Input::Settings(Map::new()));
-    run.ext.send(Input::Language("es".into()));
-    assert_eq!(
-        run.disabled(5000 * MS),
-        DisableReason::Fatal(Fatal::OutOfMemory)
-    );
-    run.ended_within(1000 * MS);
-    run.seen.extend(run.ext.take(OUTPUT_QUEUE));
-    assert!(
-        matches!(run.seen.last(), Some(Output::Disabled(_))),
-        "{:?}",
-        run.seen
-    );
-    assert!(
-        !run.ext.logs().iter().any(|l| l == "language ran"),
-        "{:?}",
-        run.ext.logs()
-    );
+        gentle.on('language', () => gentle.log('language ran'));";
+    with_worker(code, dir.path(), |worker, shared| {
+        {
+            let mut latest = lock(&shared.latest);
+            latest.settings = Some(Map::new());
+            latest.language = Some("es".into());
+        }
+        worker.step(worker.now());
+        assert!(worker.disabled);
+        assert!(lock(&shared.latest).settings.is_none());
+        let outputs: Vec<Output> =
+            std::iter::from_fn(|| worker.outbox.rx.try_recv().ok()).collect();
+        assert_eq!(
+            outputs,
+            [Output::Disabled(DisableReason::Fatal(Fatal::OutOfMemory))]
+        );
+        let logs: Vec<String> = lock(&shared.logs).lines().map(str::to_string).collect();
+        assert!(!logs.iter().any(|l| l == "language ran"), "{logs:?}");
+    });
 }
 
 /// A worker run by the test itself, one turn at a time, with `code` loaded.
@@ -821,6 +848,7 @@ fn with_worker(code: &str, dir: &Path, test: impl FnOnce(&mut Worker, &Shared)) 
         frame: std::sync::Mutex::new(None),
         logs: std::sync::Mutex::new(LogRing::default()),
         latest: std::sync::Mutex::new(Latest::default()),
+        output_wait: OutputWait::default(),
     });
     let (tx, rx) = async_channel::bounded(OUTPUT_QUEUE);
     let (wake, _woken) = async_channel::bounded(1);
