@@ -381,6 +381,58 @@ fn tampering_and_malformed_operations_only_reach_the_log() {
     assert_eq!(logs.iter().filter(|l| l.contains("closeNotice")).count(), 2);
 }
 
+/// The errors the author guide and `gentle.d.ts` document for bad
+/// arguments, besides those the test above and the storage tests check.
+#[test]
+fn bad_arguments_throw_or_log_as_documented() {
+    let dir = Scratch::new("bad-arguments");
+    let code = r#"
+        const threw = (what, fn) => {
+            try { fn(); gentle.log(what + ': nothing'); }
+            catch (e) { gentle.log(what + ': ' + e.name); }
+        };
+        threw('after ms', () => gentle.after('x', () => {}));
+        threw('after fn', () => gentle.after(1000, 'x'));
+        threw('every fn', () => gentle.every(1000));
+        threw('on event', () => gentle.on('nope', () => {}));
+        threw('on fn', () => gentle.on('command', 'x'));
+        threw('draw', () => gentle.canvas.draw({}));
+        threw('get key', () => gentle.storage.get(1));
+        threw('remove key', () => gentle.storage.remove(null));
+        threw('set undefined', () => gentle.storage.set('k', undefined));
+        threw('set function', () => gentle.storage.set('k', () => {}));
+        // None of those left a timer: 64 still fit.
+        for (let i = 0; i < 64; i++) gentle.after(60000, () => {});
+        threw('65th after', () => gentle.after(60000, () => {}));
+        threw('65th every', () => gentle.every(60000, () => {}));
+        gentle.notify({ id: 'n', title: ' ', actions: [{ id: 'a', label: ' ' }] });
+        gentle.log('done');
+    "#;
+    let mut run = start(code, dir.path());
+    run.logged("done", 2000 * MS);
+    assert_eq!(
+        run.ext.logs(),
+        [
+            "after ms: TypeError",
+            "after fn: TypeError",
+            "every fn: TypeError",
+            "on event: TypeError",
+            "on fn: TypeError",
+            "draw: TypeError",
+            "get key: TypeError",
+            "remove key: TypeError",
+            "set undefined: TypeError",
+            "set function: TypeError",
+            "65th after: RangeError",
+            "65th every: RangeError",
+            "notify: title: must not be empty; actions[0].label: must not be empty",
+            "done",
+        ]
+    );
+    run.seen.extend(run.ext.take(64));
+    assert!(!run.seen.iter().any(|o| matches!(o, Output::Notice { .. })));
+}
+
 /// The kit's own buffers and counters (`__buf`, `__pts`, `__n`, `__np`)
 /// are globals main.js can assign. Whatever it puts there, the host reads
 /// at most a rejected frame and a log line: no panic, no frame, still
