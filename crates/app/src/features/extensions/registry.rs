@@ -1017,6 +1017,9 @@ impl Registry {
     /// halfway: a new content runs, in place of the one before; a problem
     /// stops it; a package that went is dropped.
     fn apply_dev(&mut self, found: Vec<Found>, cx: &mut Context<Self>) {
+        if !self.dev_enabled {
+            return;
+        }
         let seen = found
             .iter()
             .map(|f| {
